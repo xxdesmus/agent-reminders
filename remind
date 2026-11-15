@@ -2,6 +2,8 @@
 """remind — schedule a prompt back to this herdr agent session later.
 
     remind 3h "check whether the deploy finished"
+    remind every mon 09:00 "weekly: review open PRs"   # days: mon..sun,a,b | day | weekday | weekend
+    remind every weekday 08:30 --tz Europe/London "..."   # default zone: REMIND_TZ (env or ~/.config/remind/env), else UTC
     remind ls                # all tracked: pending, firing, reopened, retrying, failed
     remind cancel <id>
     remind fire-due          # cron, every minute
@@ -20,9 +22,14 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
 
 SPOOL = Path(os.environ.get("REMIND_DIR", "~/.local/state/remind")).expanduser()
+CONFIG = Path("~/.config/remind/env").expanduser()  # REMIND_TZ=<IANA zone>; cron has no shell env
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+DAY_SETS = {"day": list(range(7)), "weekday": [0, 1, 2, 3, 4], "weekend": [5, 6]}
 STALE_FIRING = 600   # a .firing file this old means its fire-due run died
 GIVE_UP = 86400      # seconds overdue before we stop trying
 RESUME = {"claude": "claude", "omp": "omp"}
@@ -40,6 +47,68 @@ def parse_duration(s):
     if secs <= 0:
         raise ValueError("duration must be > 0")
     return secs
+
+
+def parse_days(s):
+    out = set()
+    for part in s.split(","):
+        if part in DAY_SETS:
+            out.update(DAY_SETS[part])
+        elif part in DAYS:
+            out.add(DAYS.index(part))
+        else:
+            raise ValueError(f"bad days {s!r} (use mon..sun, comma-joined, or day/weekday/weekend)")
+    return sorted(out)
+
+
+def parse_hhmm(s):
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", s):
+        raise ValueError(f"bad time {s!r} (use 24-hour HH:MM, e.g. 09:00)")
+    return s
+
+
+def check_tz(name):
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        raise ValueError(f"unknown timezone {name!r} (use an IANA name like America/Los_Angeles)") from e
+    return name
+
+
+def default_tz():
+    """(zone, fell_back_to_utc). Env wins over the config file."""
+    name = os.environ.get("REMIND_TZ")
+    if name is None and CONFIG.exists():
+        for line in CONFIG.read_text().splitlines():
+            k, _, v = line.strip().removeprefix("export ").partition("=")
+            if k.strip() == "REMIND_TZ":
+                name = v.strip().strip("'\"")
+    if not name:
+        return "UTC", True
+    return check_tz(name), False
+
+
+def next_due(repeat, after):
+    """First occurrence strictly after `after` (UTC epoch). zoneinfo's defaults give the
+    agreed DST behavior: a nonexistent time shifts forward by the gap, an ambiguous one
+    resolves to its first occurrence (fold=0)."""
+    tz = ZoneInfo(repeat["tz"])
+    hh, mm = map(int, repeat["time"].split(":"))
+    start = datetime.fromtimestamp(after, tz).date()
+    for offset in range(8):
+        day = start + timedelta(days=offset)
+        if day.weekday() not in repeat["days"]:
+            continue
+        ts = datetime(day.year, day.month, day.day, hh, mm, tzinfo=tz).timestamp()
+        if ts > after:
+            return ts
+    raise ValueError(f"no occurrence for {repeat}")  # unreachable with non-empty days
+
+
+def rule(repeat):
+    days = repeat["days"]
+    name = next((k for k, v in DAY_SETS.items() if v == days), None)
+    return f"{name or ','.join(DAYS[d] for d in days)} {repeat['time']}"
 
 
 def herdr(*args):
@@ -86,6 +155,14 @@ def add(text, seconds, ctx, now):
     return rem
 
 
+def add_repeat(text, repeat, ctx, now):
+    SPOOL.mkdir(parents=True, exist_ok=True)
+    rem = {"id": secrets.token_hex(4), "created": now, "due": next_due(repeat, now),
+           "text": text, "first_fail": None, "repeat": repeat, **ctx}
+    _write(SPOOL / f"{rem['id']}.json", rem)
+    return rem
+
+
 def due_files(now):
     if not SPOOL.exists():
         return []
@@ -100,7 +177,10 @@ def due_files(now):
     for p in SPOOL.glob("*.firing"):
         try:
             if wall - p.stat().st_mtime > STALE_FIRING:
-                out.append(p)
+                if p.with_suffix(".json").exists():
+                    p.unlink()  # crash after release/reschedule wrote .json: don't re-deliver
+                else:
+                    out.append(p)
         except OSError:
             continue
     return sorted(out)
@@ -133,6 +213,10 @@ def cancel(rid):
 
 def message(rem):
     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(rem["created"]))
+    if rem.get("repeat"):
+        r = rem["repeat"]
+        due = datetime.fromtimestamp(rem["due"], ZoneInfo(r["tz"])).strftime("%Y-%m-%d %H:%M")
+        return f"⏰ Reminder (every {rule(r)} {r['tz']}, due {due}): {rem['text']}"
     return f"⏰ Reminder (set {when}): {rem['text']}"
 
 
@@ -148,7 +232,8 @@ def reopen(rem):
               "--no-focus")
     pane = r["root_pane"]["pane_id"]
     rem["reopened_pane"] = pane  # persisted on release; later ticks prompt it once idle
-    herdr("pane", "run", pane, shlex.join([RESUME[rem["agent"]], "--resume", rem["session"]]))
+    cmd = [RESUME[rem["agent"]]] if rem.get("repeat") else [RESUME[rem["agent"]], "--resume", rem["session"]]
+    herdr("pane", "run", pane, shlex.join(cmd))
     return pane
 
 
@@ -163,6 +248,9 @@ def deliver(rem, now):
         if a.get("agent_status") not in ("idle", "done"):
             return "retry"
         herdr("agent", "prompt", a["pane_id"], message(rem))
+        new = (a.get("agent_session") or {}).get("value")
+        if rem.get("repeat") and new:  # series follows its newest agent
+            rem["session"], rem["pane"] = new, a["pane_id"]
         return "delivered"
     # Don't prompt now: herdr needs a few seconds to detect the resumed agent.
     reopen(rem)
@@ -179,7 +267,16 @@ def fire_due(now):
         except (OSError, ValueError) as e:
             print(f"remind: unreadable {firing.name}: {e}", file=sys.stderr)
             continue
-        if now - rem["due"] > GIVE_UP:
+        if rem.get("repeat"):
+            # Series: 24h counts from the first attempt, so an occurrence missed while the
+            # box was down still gets delivered once, late.
+            rem.setdefault("tried", now)
+        if rem.get("repeat") and now - rem["tried"] > GIVE_UP:
+            emailme(f"remind: gave up on '{rem['title']}' this time",
+                    f"Could not deliver for 24h; skipping to the next occurrence.\n\n{message(rem)}")
+            reschedule(firing, rem, now)
+            continue
+        if not rem.get("repeat") and now - rem["due"] > GIVE_UP:
             (SPOOL / "failed").mkdir(exist_ok=True)
             _write(SPOOL / "failed" / f"{rem['id']}.json", rem)
             firing.unlink(missing_ok=True)
@@ -200,14 +297,27 @@ def fire_due(now):
             continue
         print(f"remind: {rem['id']} {outcome}", file=sys.stderr)
         if outcome == "delivered":
-            firing.unlink(missing_ok=True)
+            if rem.get("repeat"):
+                reschedule(firing, rem, now)
+            else:
+                firing.unlink(missing_ok=True)
             continue
         release(firing, rem)  # retry, or reopened and waiting for the agent to go idle
         if outcome == "reopened":
             emailme(f"remind: reopened '{rem['title']}'",
-                    f"Its pane was gone, so I resumed the {rem['agent']} session in new herdr "
+                    f"Its pane was gone, so I {'started a fresh' if rem.get('repeat') else 'resumed the'} "
+                    f"{rem['agent']} {'agent' if rem.get('repeat') else 'session'} in new herdr "
                     f"workspace pane {rem['reopened_pane']} ({rem['cwd']}). It gets this prompt "
                     f"once idle (if it's stuck on a prompt, answer it there):\n\n{message(rem)}")
+
+
+def reschedule(firing, rem, now):
+    """Series: next occurrence strictly after now (missed ones coalesce), fresh state."""
+    rem["due"] = next_due(rem["repeat"], now)
+    rem["first_fail"] = None
+    rem.pop("reopened_pane", None)
+    rem.pop("tried", None)
+    release(firing, rem)
 
 
 def rows():
@@ -237,13 +347,15 @@ def _rel(secs):
 def format_rows(rs, now, width=120):
     if not rs:
         return "no reminders"
-    lines = [f"{'ID':<8}  {'DUE':<16}  {'WHEN':<10}  {'STATE':<8}  {'AGENT':<22}  TEXT"]
+    head = f"DUE ({time.strftime('%Z')})"  # box-local; a series' own zone is in its rule
+    lines = [f"{'ID':<8}  {head:<16}  {'WHEN':<10}  {'STATE':<8}  {'AGENT':<22}  TEXT"]
     for r in rs:
         d = r["due"] - now
         when = f"in {_rel(d)}" if d > 0 else f"{_rel(d)} ago"
         due = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["due"]))
         who = f"{r['agent']}@{Path(r['cwd']).name}"[:22]
-        line = f"{r['id']:<8}  {due:<16}  {when:<10}  {r['state']:<8}  {who:<22}  {r['text']}"
+        text = f"↻ {rule(r['repeat'])} {r['text']}" if r.get("repeat") else r["text"]
+        line = f"{r['id']:<8}  {due:<16}  {when:<10}  {r['state']:<8}  {who:<22}  {text}"
         line = line.replace("\n", " ")
         lines.append(line if len(line) <= width else line[: width - 1] + "…")
     return "\n".join(lines)
@@ -266,11 +378,28 @@ def main(argv):
             return 0
         print(f"remind: no reminder {argv[1]}", file=sys.stderr)
         return 1
-    if len(argv) < 2:
-        print("usage: remind <90m|3h|1d> <text...>", file=sys.stderr)
-        return 2
+    repeat = None
     try:
-        secs = parse_duration(cmd)
+        if cmd == "every":
+            rest = argv[3:]
+            if len(argv) < 3:
+                raise ValueError("usage: remind every <days> <HH:MM> [--tz ZONE] <text...>")
+            if rest[:1] == ["--tz"]:
+                if len(rest) < 2:
+                    raise ValueError("--tz needs a zone")
+                tz, rest = check_tz(rest[1]), rest[2:]
+            else:
+                tz, fell_back = default_tz()
+                if fell_back:
+                    print(f"remind: warning: no REMIND_TZ set (env or {CONFIG}); using UTC",
+                          file=sys.stderr)
+            repeat = {"days": parse_days(argv[1]), "time": parse_hhmm(argv[2]), "tz": tz}
+            words = rest
+        else:
+            secs, words = parse_duration(cmd), argv[1:]
+        if not words:
+            raise ValueError("usage: remind <90m|3h|1d> <text...> | remind every <days> <HH:MM> "
+                             "[--tz ZONE] <text...>")
     except ValueError as e:
         print(f"remind: {e}", file=sys.stderr)
         return 2
@@ -283,11 +412,17 @@ def main(argv):
     except HerdrError as e:
         print(f"remind: {e}", file=sys.stderr)
         return 2
-    rem = add(" ".join(argv[1:]), secs, ctx, time.time())
-    due = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(rem["due"]))
-    print(f"reminder {rem['id']} set for {due} -> {ctx['agent']} '{ctx['title']}'")
+    text, now = " ".join(words), time.time()
+    if repeat:
+        rem = add_repeat(text, repeat, ctx, now)
+        due = datetime.fromtimestamp(rem["due"], ZoneInfo(repeat["tz"])).strftime("%Y-%m-%d %H:%M %Z")
+        print(f"reminder {rem['id']} every {rule(repeat)} {repeat['tz']}, first {due} "
+              f"-> {ctx['agent']} '{ctx['title']}'")
+    else:
+        rem = add(text, secs, ctx, now)
+        due = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(rem["due"]))
+        print(f"reminder {rem['id']} set for {due} -> {ctx['agent']} '{ctx['title']}'")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

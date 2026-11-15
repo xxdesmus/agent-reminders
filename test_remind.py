@@ -225,6 +225,183 @@ def test_give_up_after_24h():
     assert any("gave up" in s.lower() for s, _ in f.emails)
 
 
+# ---- recurring ----
+
+from datetime import datetime, timezone  # noqa: E402
+
+LA = "America/Los_Angeles"
+
+
+def utc(*a):
+    return datetime(*a, tzinfo=timezone.utc).timestamp()
+
+
+def rep(days, at="09:00", tz=LA):
+    return {"days": days, "time": at, "tz": tz}
+
+
+def add_rep(repeat, now, ctx=CTX):
+    return R.add_repeat("weekly x", repeat, ctx, now)
+
+
+def test_parse_schedule():
+    assert R.parse_days("mon,thu") == [0, 3]
+    assert R.parse_days("thu,mon,mon") == [0, 3]
+    assert R.parse_days("weekday") == [0, 1, 2, 3, 4]
+    assert R.parse_days("weekend") == [5, 6]
+    assert R.parse_days("day") == list(range(7))
+    for bad in ("funday", "", "mon,", "Mon"):
+        try:
+            R.parse_days(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted days {bad!r}")
+    assert R.parse_hhmm("09:00") == "09:00" and R.parse_hhmm("23:59") == "23:59"
+    for bad in ("25:00", "9:5", "9:05", "12:60", "noon"):
+        try:
+            R.parse_hhmm(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted time {bad!r}")
+
+
+def test_every_cli_rejects_bad_input():
+    reset()
+    os.environ["HERDR_PANE_ID"] = "w1:p1"
+    R.capture = lambda pane: dict(CTX)
+    for argv in (["every", "funday", "09:00", "x"], ["every", "mon", "25:00", "x"],
+                 ["every", "mon", "09:00", "--tz", "Mars/Base", "x"], ["every", "mon", "09:00"]):
+        assert R.main(argv) == 2, argv
+    assert list(R.SPOOL.glob("*.json")) == []
+
+
+def test_zone_default():
+    os.environ.pop("REMIND_TZ", None)
+    R.CONFIG = Path(tempfile.mkdtemp()) / "env"
+    assert R.default_tz() == ("UTC", True)           # unset -> UTC + warn
+    R.CONFIG.write_text("# c\nREMIND_TZ=America/Los_Angeles\n")
+    assert R.default_tz() == (LA, False)             # file used when env absent
+    os.environ["REMIND_TZ"] = "Europe/London"
+    assert R.default_tz() == ("Europe/London", False)  # env wins
+    os.environ["REMIND_TZ"] = "Nope/Zone"
+    try:
+        R.default_tz()
+        raise AssertionError("accepted bad zone")
+    except ValueError:
+        pass
+    os.environ.pop("REMIND_TZ")
+
+
+def test_next_due_monday():
+    r = rep([0])  # Mon 09:00 LA = 17:00 UTC in PST
+    assert R.next_due(r, utc(2026, 11, 15, 12)) == utc(2026, 11, 16, 17)  # from Sunday
+    assert R.next_due(r, utc(2026, 11, 16, 16, 59)) == utc(2026, 11, 16, 17)  # 08:59
+    assert R.next_due(r, utc(2026, 11, 16, 17)) == utc(2026, 11, 23, 17)  # exactly 09:00
+    assert R.next_due(r, utc(2026, 11, 16, 17, 1)) == utc(2026, 11, 23, 17)  # 09:01
+
+
+def test_next_due_dst():
+    spring = rep([6], "02:30")  # 2027-03-14 02:30 doesn't exist in LA -> 03:30 PDT
+    assert R.next_due(spring, utc(2027, 3, 13, 12)) == utc(2027, 3, 14, 10, 30)
+    fall = rep([6], "01:30")    # 2026-11-01 01:30 happens twice -> first (PDT) only
+    first = R.next_due(fall, utc(2026, 10, 31, 12))
+    assert first == utc(2026, 11, 1, 8, 30)
+    assert R.next_due(fall, first) == utc(2026, 11, 8, 9, 30)  # next week, not the PST repeat
+
+
+def test_missed_fires_coalesce():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    r = add_rep(rep([0]), now=utc(2026, 10, 1))  # first due Mon 2026-10-05
+    now = utc(2026, 11, 15, 12)                    # several Mondays missed
+    R.fire_due(now)
+    (p,) = prompts(f)
+    assert "every mon 09:00 America/Los_Angeles, due 2026-10-05 09:00" in p[3]
+    saved = json.loads((R.SPOOL / f"{r['id']}.json").read_text())
+    assert saved["due"] == utc(2026, 11, 16, 17)
+
+
+def test_series_survives_delivery():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    r = add_rep(rep([0]), now=utc(2026, 11, 15, 12))
+    p = R.SPOOL / f"{r['id']}.json"
+    d = json.loads(p.read_text())
+    d.update(first_fail=1.0)
+    R._write(p, d)
+    R.fire_due(utc(2026, 11, 16, 17, 1))
+    saved = json.loads(p.read_text())
+    assert saved["due"] == utc(2026, 11, 23, 17) and saved["first_fail"] is None
+    assert "reopened_pane" not in saved and "tried" not in saved and not list(R.SPOOL.glob("*.firing"))
+
+
+def test_series_give_up_keeps_series():
+    reset()
+    f = Fake(down=True)
+    install(f)
+    r = add_rep(rep([0]), now=utc(2026, 11, 15, 12))
+    R.fire_due(utc(2026, 11, 16, 17, 1))   # first attempt fails
+    assert not any("gave up" in s.lower() for s, _ in f.emails)
+    R.fire_due(utc(2026, 11, 17, 17, 2))   # >24h after first attempt
+    assert not (R.SPOOL / "failed").exists()
+    saved = json.loads((R.SPOOL / f"{r['id']}.json").read_text())
+    assert saved["due"] == utc(2026, 11, 23, 17)
+    assert any("gave up" in s.lower() for s, _ in f.emails)
+
+
+def test_series_pane_gone_starts_fresh_and_adopts():
+    reset()
+    f = Fake([])
+    orig = f.herdr
+
+    def h(*args):
+        if args[:2] == ("pane", "get"):
+            f.calls.append(args)
+            return {"pane": {"pane_id": args[2], "agent_status": "idle",
+                             "agent_session": {"value": "sess-NEW"}}}
+        return orig(*args)
+
+    R.herdr = h
+    R.emailme = f.emailme
+    r = add_rep(rep([0]), now=utc(2026, 11, 15, 12))
+    R.fire_due(utc(2026, 11, 16, 17, 1))
+    assert ("pane", "run", "w9:p1", "claude") in f.calls      # fresh, no --resume
+    assert prompts(f) == [] and len(f.emails) == 1
+    R.fire_due(utc(2026, 11, 16, 17, 2))
+    assert prompts(f)[0][2] == "w9:p1"
+    saved = json.loads((R.SPOOL / f"{r['id']}.json").read_text())
+    assert saved["session"] == "sess-NEW" and saved["due"] == utc(2026, 11, 23, 17)
+    assert len(f.emails) == 1
+
+
+def test_crash_mid_reschedule_no_redelivery():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    r = add_rep(rep([0]), now=utc(2026, 11, 15, 12))
+    p = R.SPOOL / f"{r['id']}.json"
+    old = json.loads(p.read_text())
+    stale = R.SPOOL / f"{r['id']}.firing"
+    stale.write_text(json.dumps(old))               # old occurrence, crashed run
+    R._write(p, dict(old, due=utc(2026, 11, 23, 17)))  # reschedule had landed
+    t = time.time() - 700
+    os.utime(stale, (t, t))
+    R.fire_due(utc(2026, 11, 20))
+    assert prompts(f) == [] and not stale.exists() and p.exists()
+
+
+def test_ls_shows_rule_and_oneshot_unchanged():
+    reset()
+    add_rep(rep([0]), now=utc(2026, 11, 15, 12))
+    one = R.add("plain", 60, CTX, now=utc(2026, 11, 15, 12))
+    assert "repeat" not in one
+    out = R.format_rows(R.rows(), now=utc(2026, 11, 15, 12), width=200)
+    assert "↻ mon 09:00 weekly x" in out
+    assert "  plain" in out and "↻ " not in out.splitlines()[1]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

@@ -1,6 +1,6 @@
 ---
 name: remind
-description: Use when you need to check back on something later — "check back on X in 3 hours", "remind me tomorrow", "look at the deploy in 30 minutes", "follow up on this PR later", or any time you'd wait on a slow external thing (CI, deploy, DNS, a reply). Schedules a prompt back into THIS agent session via the `remind` CLI; survives session exit, herdr restart, and reboot. Works the same under Claude Code, OpenCode, and Oh My Pi (omp).
+description: Use when you need to check back on something later — "check back on X in 3 hours", "remind me tomorrow", "look at the deploy in 30 minutes", "follow up on this PR later", "every Monday morning check Y" (recurring), or any time you'd wait on a slow external thing (CI, deploy, DNS, a reply). Schedules a prompt back into THIS agent session via the `remind` CLI; survives session exit, herdr restart, and reboot. Works the same under Claude Code, OpenCode, and Oh My Pi (omp).
 ---
 
 # Reminders back to this session
@@ -13,11 +13,19 @@ and can't reach this machine. Use `remind` instead.
 remind 3h "check whether the deploy finished; if green, close the PR"
 remind 90m "re-run the flaky test suite"
 remind 1d "see if upstream merged the fix"
+remind every mon 09:00 "weekly: review open Dependabot PRs in this repo"
+remind every weekday 08:30 --tz Europe/London "..."   # days: mon..sun, mon,thu, day, weekday, weekend
 remind ls          # all tracked reminders + state (alias: list)
 remind cancel <id>
 ```
 
-- Durations: `30m`, `3h`, `1d`, `1h30m`. No clock times, no repeats.
+- One-shot durations: `30m`, `3h`, `1d`, `1h30m`.
+- Repeats: `every <days> <HH:MM>` (24-hour), read in the user's zone (`REMIND_TZ`,
+  e.g. `Europe/London`; `--tz` overrides). No cron syntax, no
+  intervals, no monthly rules.
+- A repeat goes to you if your pane is still open, otherwise to a **fresh** agent
+  in the same folder (not a resume), which then owns the series. Missed occurrences
+  fire once, late. `remind cancel <id>` ends a whole series.
 - Run it from your own pane; it detects the herdr pane + session itself.
 - When it fires you get a prompt: `⏰ Reminder (set <time>): <text>`.
   Write the text so future-you can act cold: what to check, how, what to do next.

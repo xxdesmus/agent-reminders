@@ -28,26 +28,42 @@ Run from inside an agent's herdr pane (the agent normally does this itself via t
 
 ```bash
 remind 3h "check X"      # durations: 30m, 3h, 1d, 1h30m
+remind every mon 09:00 "weekly check"            # repeats; days: mon..sun, mon,thu, day, weekday, weekend
+remind every weekday 08:30 --tz Europe/London "…"   # zone override
 remind ls                # all tracked reminders + state (alias: list)
-remind cancel <id>
+remind cancel <id>       # ends a whole series too
 remind fire-due          # what cron runs every minute
 ```
 
 `remind ls`:
 
 ```
-ID        DUE               WHEN        STATE     AGENT                   TEXT
+ID        DUE (UTC)         WHEN        STATE     AGENT                   TEXT
+56c7b845  2026-11-16 17:00  in 21h58m   pending   claude@universalRemind  ↻ mon 09:00 weekly check
 b10fda8b  2026-11-16 17:29  in 23h58m   pending   claude@my-app           re-check the soak test …
 ```
 
-States: `pending` (waiting), `firing` (being delivered now), `reopened` (session
+Repeats show `↻ <rule>` before the text. States: `pending` (waiting), `firing` (being delivered now), `reopened` (session
 resumed in a new pane, waiting for it to go idle), `retrying` (delivery failing,
 user emailed), `failed` (gave up after 24h).
+
+### Recurring reminders
+
+- **Zone:** `REMIND_TZ` from the environment, else `~/.config/remind/env`
+  (`REMIND_TZ=Europe/London`, say), else UTC with a warning. Each
+  series stores its zone when created and follows daylight saving (a nonexistent
+  02:30 fires at 03:30; an ambiguous 01:30 fires once).
+- **Delivery:** to the original agent if its pane is open (waiting while busy),
+  otherwise a **fresh** agent in the same folder, which the series then follows.
+- **Missed occurrences** (box down, agent busy) fire once, late, then the next one
+  after now is scheduled. A series gives up an occurrence after 24h of failed
+  attempts (email) and moves on; only `cancel` ends it.
 
 The agent receives:
 
 ```
 ⏰ Reminder (set 2026-11-15 17:29 UTC): check X
+⏰ Reminder (every mon 09:00 America/Los_Angeles, due 2026-11-16 09:00): weekly check
 ```
 
 ## How it works
@@ -102,4 +118,6 @@ adds the every-minute cron entry with `PATH` and `HERDR_SOCKET_PATH` set.
 
 ## Limits (deliberate)
 
-Durations only (no clock times), no recurring reminders, one host only. Add when needed.
+No clock-time one-shots, no cron syntax or intervals or monthly rules, no skip-once,
+one host only. Add when needed.
+***REMOVED***
