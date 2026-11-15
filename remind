@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""remind — schedule a prompt back to this herdr agent session later.
+
+    remind 3h "check whether the deploy finished"
+    remind list
+    remind cancel <id>
+    remind fire-due          # cron, every minute
+
+Reminders are JSON files in $REMIND_DIR (default ~/.local/state/remind/).
+fire-due finds the agent's live pane by session id and prompts it; if the
+pane is gone it reopens the session in a new herdr workspace and emails you.
+"""
+
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SPOOL = Path(os.environ.get("REMIND_DIR", "~/.local/state/remind")).expanduser()
+STALE_FIRING = 600   # a .firing file this old means its fire-due run died
+GIVE_UP = 86400      # seconds overdue before we stop trying
+RESUME = {"claude": "claude", "omp": "omp"}
+
+
+class HerdrError(Exception):
+    pass
+
+
+def parse_duration(s):
+    parts = re.findall(r"(\d+)([mhd])", s)
+    if not parts or "".join(n + u for n, u in parts) != s:
+        raise ValueError(f"bad duration {s!r} (use e.g. 90m, 3h, 1d, 1h30m)")
+    secs = sum(int(n) * {"m": 60, "h": 3600, "d": 86400}[u] for n, u in parts)
+    if secs <= 0:
+        raise ValueError("duration must be > 0")
+    return secs
+
+
+def herdr(*args):
+    try:
+        r = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise HerdrError(f"herdr {' '.join(args[:2])}: {e}") from e
+    if r.returncode != 0:
+        raise HerdrError(f"herdr {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()}")
+    try:
+        return json.loads(r.stdout).get("result", {}) if r.stdout.strip() else {}
+    except json.JSONDecodeError as e:
+        raise HerdrError(f"herdr {' '.join(args[:2])}: bad JSON") from e
+
+
+def emailme(subject, body):
+    try:
+        subprocess.run(["emailme", "-s", subject], input=body, text=True,
+                       capture_output=True, timeout=60, check=True)
+    except Exception as e:  # noqa: BLE001 — email is best-effort; never block delivery
+        print(f"remind: emailme failed: {e}", file=sys.stderr)
+
+
+def capture(pane_id):
+    p = herdr("pane", "get", pane_id)["pane"]
+    session = (p.get("agent_session") or {}).get("value")
+    if p.get("agent") not in RESUME or not session:
+        raise HerdrError(f"pane {pane_id} has no claude/omp agent session")
+    return {"agent": p["agent"], "session": session, "cwd": p.get("cwd") or os.path.expanduser("~"),
+            "pane": pane_id, "title": p.get("terminal_title_stripped") or p["agent"]}
+
+
+def _write(path, rem):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rem, indent=1))
+    os.replace(tmp, path)
+
+
+def add(text, seconds, ctx, now):
+    SPOOL.mkdir(parents=True, exist_ok=True)
+    rem = {"id": secrets.token_hex(4), "created": now, "due": now + seconds,
+           "text": text, "first_fail": None, **ctx}
+    _write(SPOOL / f"{rem['id']}.json", rem)
+    return rem
+
+
+def due_files(now):
+    if not SPOOL.exists():
+        return []
+    out = []
+    for p in SPOOL.glob("*.json"):
+        try:
+            if json.loads(p.read_text())["due"] <= now:
+                out.append(p)
+        except (OSError, ValueError, KeyError):
+            continue
+    wall = time.time()
+    for p in SPOOL.glob("*.firing"):
+        try:
+            if wall - p.stat().st_mtime > STALE_FIRING:
+                out.append(p)
+        except OSError:
+            continue
+    return sorted(out)
+
+
+def claim(p):
+    dst = p.with_suffix(".firing")
+    try:
+        os.rename(p, dst)
+        os.utime(dst)  # fresh mtime marks it as in-flight
+    except FileNotFoundError:
+        return None
+    return dst
+
+
+def release(firing, rem):
+    _write(SPOOL / f"{rem['id']}.json", rem)
+    firing.unlink(missing_ok=True)
+
+
+def cancel(rid):
+    hit = False
+    for suf in (".json", ".firing"):
+        p = SPOOL / f"{rid}{suf}"
+        if p.exists():
+            p.unlink()
+            hit = True
+    return hit
+
+
+def message(rem):
+    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(rem["created"]))
+    return f"⏰ Reminder (set {when}): {rem['text']}"
+
+
+def find_pane(session):
+    for a in herdr("agent", "list").get("agents", []):
+        if (a.get("agent_session") or {}).get("value") == session:
+            return a
+    return None
+
+
+def reopen(rem):
+    r = herdr("workspace", "create", "--cwd", rem["cwd"], "--label", f"⏰ {rem['title']}"[:60],
+              "--no-focus")
+    pane = r["root_pane"]["pane_id"]
+    herdr("pane", "run", pane, shlex.join([RESUME[rem["agent"]], "--resume", rem["session"]]))
+    # ponytail: fixed 2-min wait for the resumed agent to settle; raise if slow resumes show up in remind.log
+    herdr("agent", "wait", pane, "--until", "idle", "--timeout", "120000")
+    return pane
+
+
+def deliver(rem, now):
+    a = find_pane(rem["session"])
+    if a is not None:
+        if a.get("agent_status") not in ("idle", "done"):
+            return "retry"
+        herdr("agent", "prompt", a["pane_id"], message(rem))
+        return "delivered"
+    pane = reopen(rem)
+    herdr("agent", "prompt", pane, message(rem))
+    rem["reopened_pane"] = pane
+    return "reopened"
+
+
+def fire_due(now):
+    for p in due_files(now):
+        firing = claim(p)
+        if firing is None:
+            continue
+        try:
+            rem = json.loads(firing.read_text())
+        except (OSError, ValueError) as e:
+            print(f"remind: unreadable {firing.name}: {e}", file=sys.stderr)
+            continue
+        if now - rem["due"] > GIVE_UP:
+            (SPOOL / "failed").mkdir(exist_ok=True)
+            _write(SPOOL / "failed" / f"{rem['id']}.json", rem)
+            firing.unlink(missing_ok=True)
+            emailme(f"remind: gave up on '{rem['title']}'",
+                    f"Could not deliver for 24h. Reminder was:\n\n{rem['text']}\n\n"
+                    f"Agent {rem['agent']} session {rem['session']} in {rem['cwd']}.")
+            continue
+        try:
+            outcome = deliver(rem, now)
+        except Exception as e:  # noqa: BLE001 — any failure = retry next tick, never drop
+            print(f"remind: {rem['id']} failed: {e}", file=sys.stderr)
+            if rem.get("first_fail") is None:
+                rem["first_fail"] = now
+                emailme(f"remind: can't deliver '{rem['title']}' yet",
+                        f"Will keep retrying every minute for 24h.\n\nError: {e}\n\n"
+                        f"Reminder: {rem['text']}")
+            release(firing, rem)
+            continue
+        if outcome == "retry":
+            release(firing, rem)
+            continue
+        firing.unlink(missing_ok=True)
+        print(f"remind: {rem['id']} {outcome}", file=sys.stderr)
+        if outcome == "reopened":
+            emailme(f"remind: reopened '{rem['title']}'",
+                    f"Its pane was gone, so I resumed the {rem['agent']} session in new herdr "
+                    f"pane {rem['reopened_pane']} ({rem['cwd']}) and sent:\n\n{message(rem)}")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    if cmd == "fire-due":
+        fire_due(time.time())
+        return 0
+    if cmd == "list":
+        for p in sorted(SPOOL.glob("*.json"), key=lambda p: p.stat().st_mtime):
+            r = json.loads(p.read_text())
+            due = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["due"]))
+            print(f"{r['id']}  {due}  [{r['title'][:30]}]  {r['text']}")
+        return 0
+    if cmd == "cancel" and len(argv) == 2:
+        if cancel(argv[1]):
+            print(f"cancelled {argv[1]}")
+            return 0
+        print(f"remind: no reminder {argv[1]}", file=sys.stderr)
+        return 1
+    if len(argv) < 2:
+        print("usage: remind <90m|3h|1d> <text...>", file=sys.stderr)
+        return 2
+    try:
+        secs = parse_duration(cmd)
+    except ValueError as e:
+        print(f"remind: {e}", file=sys.stderr)
+        return 2
+    pane = os.environ.get("HERDR_PANE_ID")
+    if not pane:
+        print("remind: not inside a herdr pane (HERDR_PANE_ID unset)", file=sys.stderr)
+        return 2
+    try:
+        ctx = capture(pane)
+    except HerdrError as e:
+        print(f"remind: {e}", file=sys.stderr)
+        return 2
+    rem = add(" ".join(argv[1:]), secs, ctx, time.time())
+    due = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(rem["due"]))
+    print(f"reminder {rem['id']} set for {due} -> {ctx['agent']} '{ctx['title']}'")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
