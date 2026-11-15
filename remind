@@ -2,7 +2,7 @@
 """remind — schedule a prompt back to this herdr agent session later.
 
     remind 3h "check whether the deploy finished"
-    remind list
+    remind ls                # all tracked: pending, firing, reopened, retrying, failed
     remind cancel <id>
     remind fire-due          # cron, every minute
 
@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -209,6 +210,45 @@ def fire_due(now):
                     f"once idle (if it's stuck on a prompt, answer it there):\n\n{message(rem)}")
 
 
+def rows():
+    """Every tracked reminder with a state, soonest due first."""
+    out = []
+    for pat, base in (("*.json", "pending"), ("*.firing", "firing"), ("failed/*.json", "failed")):
+        for p in SPOOL.glob(pat):
+            try:
+                r = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            state = base
+            if base == "pending" and r.get("reopened_pane"):
+                state = "reopened"   # resumed in a new pane, waiting for it to go idle
+            elif base == "pending" and r.get("first_fail"):
+                state = "retrying"
+            out.append({**r, "state": state})
+    return sorted(out, key=lambda r: r["due"])
+
+
+def _rel(secs):
+    m = abs(int(secs)) // 60
+    d, h, m = m // 1440, m // 60 % 24, m % 60
+    return f"{d}d{h}h" if d else f"{h}h{m}m" if h else f"{m}m"
+
+
+def format_rows(rs, now, width=120):
+    if not rs:
+        return "no reminders"
+    lines = [f"{'ID':<8}  {'DUE':<16}  {'WHEN':<10}  {'STATE':<8}  {'AGENT':<22}  TEXT"]
+    for r in rs:
+        d = r["due"] - now
+        when = f"in {_rel(d)}" if d > 0 else f"{_rel(d)} ago"
+        due = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["due"]))
+        who = f"{r['agent']}@{Path(r['cwd']).name}"[:22]
+        line = f"{r['id']:<8}  {due:<16}  {when:<10}  {r['state']:<8}  {who:<22}  {r['text']}"
+        line = line.replace("\n", " ")
+        lines.append(line if len(line) <= width else line[: width - 1] + "…")
+    return "\n".join(lines)
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
@@ -217,11 +257,8 @@ def main(argv):
     if cmd == "fire-due":
         fire_due(time.time())
         return 0
-    if cmd == "list":
-        for p in sorted(SPOOL.glob("*.json"), key=lambda p: p.stat().st_mtime):
-            r = json.loads(p.read_text())
-            due = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["due"]))
-            print(f"{r['id']}  {due}  [{r['title'][:30]}]  {r['text']}")
+    if cmd in ("ls", "list"):
+        print(format_rows(rows(), time.time(), shutil.get_terminal_size((120, 24)).columns))
         return 0
     if cmd == "cancel" and len(argv) == 2:
         if cancel(argv[1]):

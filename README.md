@@ -6,7 +6,7 @@ same agent session later. Built because Claude Code's own scheduling
 
 ```bash
 remind 3h "check whether the deploy finished"
-remind list
+remind ls          # all tracked reminders + state (alias: list)
 remind cancel <id>
 ```
 

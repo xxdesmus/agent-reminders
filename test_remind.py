@@ -71,6 +71,27 @@ def test_cancel():
     assert list(R.SPOOL.glob("*.json")) == []
 
 
+def test_ls_all_states():
+    reset()
+    a = R.add("pending one", 3600, CTX, now=0.0)
+    b = R.add("in flight", 60, CTX, now=0.0)
+    R.claim(R.SPOOL / f"{b['id']}.json")
+    c = R.add("reopened", 120, CTX, now=0.0)
+    R._write(R.SPOOL / f"{c['id']}.json", dict(c, reopened_pane="w9:p1"))
+    d = R.add("dead\nmultiline", 30, CTX, now=0.0)
+    (R.SPOOL / "failed").mkdir()
+    os.rename(R.SPOOL / f"{d['id']}.json", R.SPOOL / "failed" / f"{d['id']}.json")
+    rs = R.rows()
+    assert [r["state"] for r in rs] == ["failed", "firing", "reopened", "pending"]  # by due
+    out = R.format_rows(rs, now=0.0, width=80)
+    lines = out.splitlines()
+    assert lines[0].startswith("ID") and len(lines) == 5
+    assert all(len(l) <= 80 for l in lines)
+    assert "in 1h0m" in lines[4] and "claude@tmp" in lines[4]
+    assert R.format_rows([], 0.0) == "no reminders"
+    assert R._rel(90061) == "1d1h" and R._rel(-300) == "5m"
+
+
 def test_no_herdr_env():
     reset()
     env = {k: v for k, v in os.environ.items() if k != "HERDR_PANE_ID"}
