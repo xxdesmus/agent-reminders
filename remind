@@ -146,22 +146,25 @@ def reopen(rem):
     r = herdr("workspace", "create", "--cwd", rem["cwd"], "--label", f"⏰ {rem['title']}"[:60],
               "--no-focus")
     pane = r["root_pane"]["pane_id"]
+    rem["reopened_pane"] = pane  # persisted on release; later ticks prompt it once idle
     herdr("pane", "run", pane, shlex.join([RESUME[rem["agent"]], "--resume", rem["session"]]))
-    # ponytail: fixed 2-min wait for the resumed agent to settle; raise if slow resumes show up in remind.log
-    herdr("agent", "wait", pane, "--until", "idle", "--timeout", "120000")
     return pane
 
 
 def deliver(rem, now):
     a = find_pane(rem["session"])
+    if a is None and rem.get("reopened_pane"):
+        try:  # we already reopened it on an earlier tick; wait on that pane
+            a = herdr("pane", "get", rem["reopened_pane"])["pane"]
+        except (HerdrError, KeyError):
+            a = None  # that pane is gone too; reopen fresh
     if a is not None:
         if a.get("agent_status") not in ("idle", "done"):
             return "retry"
         herdr("agent", "prompt", a["pane_id"], message(rem))
         return "delivered"
-    pane = reopen(rem)
-    herdr("agent", "prompt", pane, message(rem))
-    rem["reopened_pane"] = pane
+    # Don't prompt now: herdr needs a few seconds to detect the resumed agent.
+    reopen(rem)
     return "reopened"
 
 
@@ -194,15 +197,16 @@ def fire_due(now):
                         f"Reminder: {rem['text']}")
             release(firing, rem)
             continue
-        if outcome == "retry":
-            release(firing, rem)
-            continue
-        firing.unlink(missing_ok=True)
         print(f"remind: {rem['id']} {outcome}", file=sys.stderr)
+        if outcome == "delivered":
+            firing.unlink(missing_ok=True)
+            continue
+        release(firing, rem)  # retry, or reopened and waiting for the agent to go idle
         if outcome == "reopened":
             emailme(f"remind: reopened '{rem['title']}'",
                     f"Its pane was gone, so I resumed the {rem['agent']} session in new herdr "
-                    f"pane {rem['reopened_pane']} ({rem['cwd']}) and sent:\n\n{message(rem)}")
+                    f"workspace pane {rem['reopened_pane']} ({rem['cwd']}). It gets this prompt "
+                    f"once idle (if it's stuck on a prompt, answer it there):\n\n{message(rem)}")
 
 
 def main(argv):

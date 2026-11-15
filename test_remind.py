@@ -149,10 +149,26 @@ def test_pane_gone_reopens():
     reset()
     R.add("x", 0, CTX, now=0.0)
     f = Fake([agent("idle", session="other")])
-    install(f)
+    orig = f.herdr
+    status = {"v": "blocked"}  # e.g. trust prompt, then user answers it
+
+    def h(*args):
+        if args[:2] == ("pane", "get"):
+            f.calls.append(args)
+            return {"pane": {"pane_id": args[2], "agent_status": status["v"]}}
+        return orig(*args)
+
+    R.herdr = h
+    R.emailme = f.emailme
     R.fire_due(10.0)
     assert ("pane", "run", "w9:p1", "claude --resume sess-1") in f.calls
+    assert prompts(f) == [] and len(f.emails) == 1
+    R.fire_due(70.0)  # still blocked: wait, no new workspace, no new email
+    assert prompts(f) == [] and len(f.emails) == 1
+    status["v"] = "idle"
+    R.fire_due(130.0)
     assert prompts(f)[0][2] == "w9:p1"
+    assert len([c for c in f.calls if c[:2] == ("workspace", "create")]) == 1
     assert len(f.emails) == 1
     assert list(R.SPOOL.glob("*.*")) == []
 
