@@ -34,7 +34,8 @@ DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 DAY_SETS = {"day": list(range(7)), "weekday": [0, 1, 2, 3, 4], "weekend": [5, 6]}
 STALE_FIRING = 600   # a .firing file this old means its fire-due run died
 GIVE_UP = 86400      # seconds overdue before we stop trying
-RESUME = {"claude": "claude", "omp": "omp"}
+LOG_MAX = 1 << 20    # rotate remind.log past 1 MiB (cron appends to it every minute)
+RESUME = {"claude": "claude", "omp": "omp", "agy": "agy"}  # all take --resume <session>
 # A reminder file we cannot fully read is undeliverable: park it in failed/ and email,
 # never leave it sitting in the spool looking like it will still fire.
 REQUIRED = ("id", "text", "session", "agent", "cwd", "title")
@@ -144,7 +145,7 @@ def capture(pane_id):
         raise HerdrError(f"pane {pane_id} not found") from e
     session = (p.get("agent_session") or {}).get("value")
     if p.get("agent") not in RESUME or not session:
-        raise HerdrError(f"pane {pane_id} has no claude/omp agent session")
+        raise HerdrError(f"pane {pane_id} has no claude/omp/agy agent session")
     return {"agent": p["agent"], "session": session, "cwd": p.get("cwd") or os.path.expanduser("~"),
             "pane": pane_id, "title": p.get("terminal_title_stripped") or p["agent"]}
 
@@ -172,15 +173,20 @@ def _load(p):
         rem = json.loads(p.read_text())
         if not isinstance(rem, dict):
             raise ValueError("not a JSON object")
-        if not isinstance(rem.get("due"), (int, float)):
+        if not isinstance(rem.get("due"), (int, float)) or isinstance(rem.get("due"), bool):
             raise ValueError("'due' missing or not a number")
         bad = [k for k in REQUIRED if not isinstance(rem.get(k), str) or not rem[k]]
         if bad:
             raise ValueError("missing " + ", ".join(bad))
+        if rem["id"] != p.stem:  # the file name is the key: a mismatch would orphan the file
+            raise ValueError("'id' does not match the file name")
+        if not isinstance(rem.get("created"), (int, float)) or isinstance(rem.get("created"), bool):
+            raise ValueError("'created' missing or not a number")  # message() reads it
         rep = rem.get("repeat")
         if rep is not None:  # fire_due uses these outside any guard, so validate here
             if not isinstance(rep, dict) or not isinstance(rep.get("days"), list) \
-                    or not rep["days"] or any(d not in range(7) for d in rep["days"]) \
+                    or not rep["days"] \
+                    or any(type(d) is not int or d not in range(7) for d in rep["days"]) \
                     or not isinstance(rep.get("time"), str):
                 raise ValueError("bad 'repeat' (need days/time/tz)")
             parse_hhmm(rep["time"])
@@ -296,7 +302,10 @@ def release(firing, rem):
 
 
 def cancel(rid):
-    if not re.fullmatch(r"[0-9a-f]{4,}", rid):  # ids are hex; an id must never leave the spool
+    # A stem only, never a path: no "/" or "." can appear, so `SPOOL / f"{rid}.json"` stays
+    # inside the spool. Non-hex stems are accepted so a hand-placed file `remind ls` shows
+    # is still cancellable (the file name is the key).
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", rid):
         return False
     hit = False
     for p in (SPOOL / f"{rid}.json", SPOOL / f"{rid}.firing", SPOOL / f"{rid}.done",
@@ -387,6 +396,18 @@ def sibling_pane(rem):
     return None
 
 
+def rotate_log():
+    """Keep one old log. Cron's shell holds the log fd for this tick, so a rename here just
+    means the next tick opens a fresh remind.log (the current tick's tail lands in the
+    rotated file)."""
+    log = SPOOL / "remind.log"
+    try:
+        if log.stat().st_size > LOG_MAX:
+            os.replace(log, SPOOL / "remind.log.1")
+    except OSError:
+        pass
+
+
 def fire_due(now):
     """One cron tick. Ticks overlap whenever a slow herdr call outlives the minute, and two
     ticks running this concurrently can each reopen the same dead session or race a claim
@@ -395,6 +416,7 @@ def fire_due(now):
     if not SPOOL.is_dir():
         return  # nothing scheduled yet (or the state dir was removed)
     _ensure_dir(SPOOL)  # self-heal a spool an older install left group/world readable
+    rotate_log()
     fd = os.open(SPOOL / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
@@ -611,6 +633,9 @@ def main(argv):
         if not words:
             raise ValueError("usage: remind <90m|3h|1d> <text...> | remind every <days> <HH:MM> "
                              "[--tz ZONE] <text...>")
+        text = " ".join(words)
+        if not text.strip():  # an empty text is rejected by _load: never schedule one
+            raise ValueError("reminder text must not be empty")
     except ValueError as e:
         print(f"remind: {e}", file=sys.stderr)
         return 2
@@ -623,7 +648,7 @@ def main(argv):
     except HerdrError as e:
         print(f"remind: {e}", file=sys.stderr)
         return 2
-    text, now = " ".join(words), time.time()
+    now = time.time()
     if repeat:
         rem = add_repeat(text, repeat, ctx, now)
         due = datetime.fromtimestamp(rem["due"], ZoneInfo(repeat["tz"])).strftime("%Y-%m-%d %H:%M %Z")

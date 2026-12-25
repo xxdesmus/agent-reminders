@@ -11,8 +11,10 @@
   (`_write` → `os.replace`). Read every reminder through `_load()`, which returns
   `(reminder, error)` instead of raising: one bad file must never abort a cron tick
   or hide from `remind ls` (it gets quarantined to `failed/` + emailed).
-- `remind cancel <id>` accepts only a hex id (never a path) and clears the entry in
-  every state, `failed/` included.
+- `remind cancel <id>` accepts only a bare stem (never a path) and clears the entry in
+  every state, `failed/` included. `_load()` requires `id == file stem`, a numeric
+  `created`, and integer `repeat.days`, so a bad file is quarantined rather than
+  wedging a tick.
 - `fire_due` runs the whole tick under an exclusive `flock` on `<spool>/.lock`: ticks
   overlap whenever a herdr call outlives the minute. Keep delivery state changes inside
   `_deliver_due`/`_attempt`, and release the same `rem` dict the attempt mutated (state

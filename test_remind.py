@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Self-checks for remind. Run: python3 test_remind.py"""
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 os.environ["REMIND_DIR"] = tempfile.mkdtemp()
-R = SourceFileLoader("remind", str(HERE / "remind")).load_module()
+_spec = importlib.util.spec_from_loader("remind", importlib.machinery.SourceFileLoader(
+    "remind", str(HERE / "remind")))
+R = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(R)
 
 CTX = {"agent": "claude", "session": "sess-1", "cwd": "/tmp", "pane": "w1:p1", "title": "T"}
 
@@ -640,6 +644,115 @@ def test_clip_is_width_aware():
     evil = dict(rs[0], text="x\x1b]0;pwn\x07", cwd="/tmp/\u65e5\u672c")
     out = R.format_rows([evil], now=0.0, width=60).splitlines()[1]
     assert "\x1b" not in out and "\x07" not in out
+
+
+# ---- review pass 2: validation gaps, cancel stems, agy, log rotation ----
+
+def test_missing_created_is_quarantined_not_looped():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    (R.SPOOL / "0bad0005.json").write_text(json.dumps(
+        {"id": "0bad0005", "text": "x", "due": 0.0, "session": "s", "agent": "claude",
+         "cwd": "/tmp", "title": "T"}))
+    assert R._load(R.SPOOL / "0bad0005.json")[0] is None
+    R.fire_due(10.0)
+    assert prompts(f) == []
+    assert (R.SPOOL / "failed" / "0bad0005.json").exists()
+    assert not (R.SPOOL / "0bad0005.json").exists()
+    assert len(f.emails) == 1 and "created" in f.emails[0][1]
+    R.fire_due(20.0)  # parked: no second email, no loop
+    assert len(f.emails) == 1
+
+
+def test_id_mismatch_is_quarantined_not_leaked():
+    reset()
+    f = Fake([agent("working")])  # busy: the old bug surfaced on the retry/release path
+    install(f)
+    (R.SPOOL / "aaaa1111.json").write_text(json.dumps(
+        {"id": "bbbb2222", "text": "A", "due": 0.0, "session": "s", "agent": "claude",
+         "cwd": "/tmp", "title": "T", "created": 0.0}))
+    R.fire_due(10.0)
+    assert not (R.SPOOL / "bbbb2222.json").exists()  # never renamed to the other id
+    assert (R.SPOOL / "failed" / "aaaa1111.json").exists()
+    assert [r["state"] for r in R.rows()] == ["corrupt"]  # still unreadable in failed/
+
+
+def test_bool_day_rejected():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    (R.SPOOL / "0bad0006.json").write_text(json.dumps(
+        {"id": "0bad0006", "text": "x", "due": 0.0, "session": "s", "agent": "claude",
+         "cwd": "/tmp", "title": "T", "created": 0.0,
+         "repeat": {"days": [True], "time": "09:00", "tz": LA}}))
+    assert R._load(R.SPOOL / "0bad0006.json")[0] is None
+    R.fire_due(10.0)
+    assert (R.SPOOL / "failed" / "0bad0006.json").exists()
+
+
+def test_empty_text_rejected_by_cli():
+    reset()
+    os.environ["HERDR_PANE_ID"] = "w1:p1"
+    orig = R.capture
+    R.capture = lambda pane: dict(CTX)
+    try:
+        assert R.main(["3h", ""]) == 2
+        assert R.main(["3h", "   "]) == 2
+        assert R.main(["every", "mon", "09:00", " "]) == 2
+        assert list(R.SPOOL.glob("*.json")) == []
+    finally:
+        R.capture = orig
+        os.environ.pop("HERDR_PANE_ID", None)
+
+
+def test_cancel_accepts_non_hex_stem_but_not_a_path():
+    reset()
+    (R.SPOOL / "XYZ-1.json").write_text(json.dumps(
+        {"id": "XYZ-1", "text": "t", "session": "s", "agent": "claude", "cwd": "/tmp",
+         "title": "T", "due": 0.0, "created": 0.0}))
+    assert [r["id"] for r in R.rows()] == ["XYZ-1"]
+    assert R.cancel("XYZ-1") is True
+    assert not (R.SPOOL / "XYZ-1.json").exists()
+    assert R.cancel("../../etc/hosts") is False
+    assert R.cancel("..") is False
+    assert R.cancel("a/b") is False
+
+
+def test_agy_capture_and_reopen():
+    reset()
+    def h(*args):
+        if args[:2] == ("pane", "get"):
+            return {"pane": {"agent": "agy", "agent_session": {"value": "agy-sess-1"},
+                             "cwd": "/tmp/proj",
+                             "terminal_title_stripped": "Agy title"}}
+        return {}
+    orig = R.herdr
+    R.herdr = h
+    try:
+        ctx = R.capture("w5X:p1")
+    finally:
+        R.herdr = orig
+    assert ctx["agent"] == "agy" and ctx["session"] == "agy-sess-1"
+    R.add("x", 0, ctx, now=0.0)
+    f = Fake([])
+    install(f)
+    R.fire_due(10.0)
+    assert ("pane", "run", "w9:p1", "agy --resume agy-sess-1") in f.calls
+    assert len(f.emails) == 1
+
+
+def test_log_rotation_keeps_one_old_file():
+    reset()
+    log = R.SPOOL / "remind.log"
+    log.write_text("x" * (R.LOG_MAX + 1))
+    f = Fake([agent("idle")])
+    install(f)
+    R.fire_due(10.0)
+    assert (R.SPOOL / "remind.log.1").exists() and not log.exists()
+    log.write_text("small")
+    R.fire_due(20.0)
+    assert log.exists() and (R.SPOOL / "remind.log.1").read_text() == "x" * (R.LOG_MAX + 1)
 
 
 if __name__ == "__main__":

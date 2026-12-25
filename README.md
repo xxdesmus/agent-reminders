@@ -9,7 +9,8 @@ remind 3h "check whether the deploy finished; if green, close the PR"
 
 ## Why
 
-Agents here run as Claude Code or omp sessions inside [herdr](https://herdr.dev) panes.
+Agents here run as Claude Code, omp or Antigravity (`agy`) sessions inside
+[herdr](https://herdr.dev) panes.
 Claude Code's own scheduling doesn't cover this:
 
 | Tool | Why it fails here |
@@ -76,7 +77,7 @@ The agent receives:
 ## How it works
 
 1. `remind <dur> <text>` reads `HERDR_PANE_ID`, asks herdr for that pane's agent
-   (`claude`/`omp`), its **session id**, cwd and title, and writes
+   (`claude`/`omp`/`agy`), its **session id**, cwd and title, and writes
    `~/.local/state/remind/<id>.json`.
 2. Cron runs `remind fire-due` every minute. The whole tick takes an exclusive `flock`
    on `~/.local/state/remind/.lock`: a tick can outlive its minute (a herdr call is
@@ -93,7 +94,7 @@ The agent receives:
    - **Live pane** with that session (looked up by session, since pane ids change):
      prompt it if `idle`/`done`; if `working`/`blocked`, retry next minute.
    - **Pane gone:** open a new herdr workspace in the same cwd, run
-     `claude --resume <id>` / `omp --resume <path>`, email the user, and prompt
+     `claude --resume <id>` / `omp --resume <path>` / `agy --resume <id>`, email the user, and prompt
      that pane on a later tick once it's idle. Two reminders for the same dead
      session share one reopened pane (never two agents on one session) — but only
      when they want the same kind of pane: a one-shot resumes that session, a series
@@ -171,6 +172,11 @@ Delivery is **at-least-once**: if herdr accepts a prompt but the call then fails
 tick dies before the reminder file is retired, the reminder is sent again. A duplicate
 prompt is the deliberate price of never losing one silently.
 
-`failed/` and `remind.log` grow until you clear them (`remind cancel <id>` removes one
-failed entry). A reminder is only ever in a `.json`, `.firing`, `.done` or `failed/` file,
-and `.lock` is the tick lock — nothing else lives in the spool.
+`failed/` grows until you clear it (`remind cancel <id>` removes one failed entry).
+`remind.log` rotates on its own: past 1 MiB the tick renames it to `remind.log.1`
+(one old file kept). A reminder is only ever in a `.json`, `.firing`, `.done` or
+`failed/` file, and `.lock` is the tick lock — nothing else lives in the spool.
+
+A reminder's 24h give-up is checked *before* any delivery attempt: a reminder that
+became overdue more than 24h ago (box down) is moved to `failed/` and emailed without
+ever prompting, even if the agent is now available. Agents: `claude`, `omp`, `agy`.
