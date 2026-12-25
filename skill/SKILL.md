@@ -1,6 +1,6 @@
 ---
 name: remind
-description: Use when you need to check back on something later — "check back on X in 3 hours", "remind me tomorrow", "look at the deploy in 30 minutes", "follow up on this PR later", "every Monday morning check Y" (recurring), or any time you'd wait on a slow external thing (CI, deploy, DNS, a reply). Schedules a prompt back into THIS agent session via the `remind` CLI; survives session exit, herdr restart, and reboot. Works the same under Claude Code and Oh My Pi (omp).
+description: Use when you need to check back on something later — "check back on X in 3 hours", "remind me tomorrow", "look at the deploy in 30 minutes", "follow up on this PR later", "every Monday morning check Y" (recurring), or any time you'd wait on a slow external thing (CI, deploy, DNS, a reply). Schedules a prompt back into THIS agent session via the `remind` CLI; survives session exit, herdr restart, and reboot. Installed for every harness on the host (Claude Code, Oh My Pi, Antigravity, Codex, opencode, Pi, Gemini CLI).
 ---
 
 # Reminders back to this session
@@ -19,7 +19,8 @@ remind ls          # all tracked reminders + state (alias: list)
 remind cancel <id>
 ```
 
-- One-shot durations: `30m`, `3h`, `1d`, `1h30m`.
+- One-shot durations: `30m`, `3h`, `1d`, `1h30m`. There is no absolute-date form: express a
+  named time ("tomorrow 09:00") as a duration from now, or use a systemd timer + a mail command.
 - Repeats: `every <days> <HH:MM>` (24-hour), read in the user's zone (`REMIND_TZ`,
   e.g. `Europe/London`; `--tz` overrides). No cron syntax, no
   intervals, no monthly rules.

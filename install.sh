@@ -1,19 +1,39 @@
 #!/usr/bin/env bash
-# Install remind: CLI on PATH, agent skill, every-minute cron. Safe to re-run.
+# Install remind: CLI on PATH, agent skill in every harness's skills dir, every-minute cron. Safe to re-run.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${HOME}/.local/bin"
 STATE="${REMIND_DIR:-${HOME}/.local/state/remind}"
-SKILLS="${HOME}/.claude/skills"   # Claude Code, OpenCode and omp all load this dir
 SOCK="${HERDR_SOCKET_PATH:-${HOME}/.config/herdr/herdr.sock}"
 
-mkdir -p "$BIN" "$STATE" "$SKILLS"
+mkdir -p "$BIN" "$STATE"
 chmod 700 "$STATE"   # reminder text can carry secrets
 ln -sfn "$REPO/remind" "$BIN/remind"
 echo "linked $BIN/remind -> $REPO/remind"
-ln -sfn "$REPO/skill" "$SKILLS/remind"
-echo "linked $SKILLS/remind -> $REPO/skill"
+
+# The skill has to sit in each harness's *own* user skills dir. A home-level ~/.claude/skills
+# is read by Claude Code only: omp's claude/codex/opencode providers load those dirs from a
+# project root and never from home (so linking there left omp, Codex, opencode, Pi and agy
+# with no skill at all), and agy reads ~/.gemini/config/skills — its binary names that path,
+# while ~/.gemini/antigravity-cli/skills is deliberately not scanned. ~/.agents/skills is the
+# shared one: omp's `agents` provider, Pi, the Gemini CLI, Copilot and Grok all read it.
+# Second argument is the dir that proves the harness is installed; "" for the shared dir.
+link_skill() {
+  local dir="$1" installed="$2"
+  if [ -n "$installed" ] && [ ! -d "$installed" ]; then
+    echo "skipped $dir/remind (no $(basename "$installed") here)"
+    return 0
+  fi
+  mkdir -p "$dir"
+  ln -sfn "$REPO/skill" "$dir/remind"
+  echo "linked $dir/remind -> $REPO/skill"
+}
+link_skill "${HOME}/.agents/skills" ""                                    # omp, Pi, Gemini CLI, Copilot, Grok
+link_skill "${HOME}/.claude/skills" "${HOME}/.claude"                     # Claude Code
+link_skill "${HOME}/.codex/skills" "${HOME}/.codex"                       # Codex CLI
+link_skill "${HOME}/.config/opencode/skills" "${HOME}/.config/opencode"   # opencode
+link_skill "${HOME}/.gemini/config/skills" "${HOME}/.gemini/config"       # Antigravity (agy)
 
 CRON="* * * * * PATH=${BIN}:/usr/local/bin:/usr/bin:/bin HERDR_SOCKET_PATH=${SOCK} REMIND_DIR=${STATE} HOME=${HOME} remind fire-due >> ${STATE}/remind.log 2>&1"
 COMMENT="# universalRemind: deliver due agent reminders (see ${REPO})"

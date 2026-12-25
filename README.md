@@ -117,13 +117,27 @@ Requires: Python 3 (stdlib only), herdr, cron, and optionally `emailme`.
 ./install.sh
 ```
 
-Idempotent. It symlinks `remind` into `~/.local/bin`, symlinks `skill/` to
-`~/.claude/skills/remind` (Claude Code, OpenCode and omp all load that dir), and
-adds the every-minute cron entry with `PATH`, `HERDR_SOCKET_PATH` and `REMIND_DIR`
-set (cron has no shell env, so a custom `REMIND_DIR` must be pinned here or cron
-would read the default spool and never fire anything). Re-running repairs a stale
-entry (if `HOME`/`PATH`/`HERDR_SOCKET_PATH`/`REMIND_DIR` moved) without touching your
-other cron lines.
+Idempotent. It symlinks `remind` into `~/.local/bin`, symlinks `skill/` into each
+harness's own user skills dir, and adds the every-minute cron entry with `PATH`,
+`HERDR_SOCKET_PATH` and `REMIND_DIR` set (cron has no shell env, so a custom
+`REMIND_DIR` must be pinned here or cron would read the default spool and never fire
+anything). Re-running repairs a stale entry (if `HOME`/`PATH`/`HERDR_SOCKET_PATH`/
+`REMIND_DIR` moved) without touching your other cron lines.
+
+Skill dirs, and why each is separate (a home-level `~/.claude/skills` is **not** enough —
+omp's claude/codex/opencode providers read those dirs from a project root only, never
+from home, so a skill linked only there is invisible to omp, Codex, opencode, Pi and agy):
+
+| Dir | Harnesses that read it |
+|---|---|
+| `~/.agents/skills` | omp (`agents` provider), Pi, Gemini CLI, Copilot, Grok |
+| `~/.claude/skills` | Claude Code |
+| `~/.codex/skills` | Codex CLI (`$CODEX_HOME/skills`, plus `~/.agents/skills`) |
+| `~/.config/opencode/skills` | opencode |
+| `~/.gemini/config/skills` | Antigravity (`agy`); `~/.gemini/antigravity-cli/skills` is not scanned |
+
+A dir whose harness is not installed is skipped. `omp skill list` must show `remind`
+after installing.
 
 ## Files
 
