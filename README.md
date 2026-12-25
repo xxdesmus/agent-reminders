@@ -105,7 +105,8 @@ The agent receives:
 Every write is atomic (`tmp` + `rename`) and fsynced (file and directory), so a reminder
 the CLI confirmed survives a power cut, not just a clean reboot.
 
-Emails go through a command named `emailme` (`emailme -s <subject>`, body on stdin; skipped\nif it is not installed) and are best-effort; they never block delivery.
+Emails go through a command named `emailme` (`emailme -s <subject>`, body on stdin; skipped
+if it is not installed) and are best-effort; they never block delivery.
 
 State is private: the spool dir is `0700` and reminder files `0600` (reminder text can
 carry URLs, tokens, or anything else you pasted into a prompt).
@@ -148,7 +149,7 @@ after installing.
 | `test_remind.py` | Self-checks, herdr/emailme stubbed: `python3 test_remind.py`. |
 | `skill/SKILL.md` | Tells agents when/how to use `remind`. |
 | `install.sh` | Installer. |
-***REMOVED******REMOVED***| `~/.local/state/remind/` | Runtime: reminders, `failed/`, `remind.log`, `.lock` (tick lock). |
+| `~/.local/state/remind/` | Runtime: reminders, `failed/`, `remind.log`, `.lock` (tick lock). |
 
 ## Troubleshooting
 
@@ -167,7 +168,7 @@ after installing.
 
 No clock-time one-shots, no cron syntax or intervals or monthly rules, no skip-once,
 one host only. Add when needed.
-***REMOVED***
+
 Delivery is **at-least-once**: if herdr accepts a prompt but the call then fails, or the
 tick dies before the reminder file is retired, the reminder is sent again. A duplicate
 prompt is the deliberate price of never losing one silently.
