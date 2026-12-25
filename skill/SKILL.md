@@ -1,6 +1,6 @@
 ---
 name: remind
-description: Use when you need to check back on something later — "check back on X in 3 hours", "remind me tomorrow", "look at the deploy in 30 minutes", "follow up on this PR later", "every Monday morning check Y" (recurring), or any time you'd wait on a slow external thing (CI, deploy, DNS, a reply). Schedules a prompt back into THIS agent session via the `remind` CLI; survives session exit, herdr restart, and reboot. Works the same under Claude Code, OpenCode, and Oh My Pi (omp).
+description: Use when you need to check back on something later — "check back on X in 3 hours", "remind me tomorrow", "look at the deploy in 30 minutes", "follow up on this PR later", "every Monday morning check Y" (recurring), or any time you'd wait on a slow external thing (CI, deploy, DNS, a reply). Schedules a prompt back into THIS agent session via the `remind` CLI; survives session exit, herdr restart, and reboot. Works the same under Claude Code and Oh My Pi (omp).
 ---
 
 # Reminders back to this session
@@ -29,10 +29,15 @@ remind cancel <id>
 - Run it from your own pane; it detects the herdr pane + session itself.
 - When it fires you get a prompt: `⏰ Reminder (set <time>): <text>`.
   Write the text so future-you can act cold: what to check, how, what to do next.
-- If your pane is gone by then, it reopens your session in a new herdr
-  workspace (resume) and emails the user.
+- If your pane is gone by then, a one-shot reopens your session in a new herdr
+  workspace (resume) and emails the user; a series starts a fresh agent in the
+  same folder instead (and then follows it).
 - If you're busy, it waits until you're idle. After 24h undeliverable it emails
   the user and gives up.
+- If a reminder file can't be read, it is parked in `failed/` and the user is emailed;
+  `remind ls` shows it as `failed`/`corrupt` and `remind cancel <id>` clears it.
+- Fallback and failure emails contain the reminder text (plus agent kind, session id
+  and cwd). Keep secrets out of reminder text you would not email.
 - Tell the user the reminder id and due time when you set one.
 
 Log: `~/.local/state/remind/remind.log`.

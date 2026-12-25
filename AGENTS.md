@@ -7,6 +7,17 @@
   types into the pane's shell, so its command is built with `shlex.join`.
 - Never drop a reminder silently: every path ends delivered, retried, or moved to
   `failed/` with an email.
+- Spool state is private (dir `0700`, files `0600`) and written atomically
+  (`_write` → `os.replace`). Read every reminder through `_load()`, which returns
+  `(reminder, error)` instead of raising: one bad file must never abort a cron tick
+  or hide from `remind ls` (it gets quarantined to `failed/` + emailed).
+- `remind cancel <id>` accepts only a hex id (never a path) and clears the entry in
+  every state, `failed/` included.
+- `fire_due` runs the whole tick under an exclusive `flock` on `<spool>/.lock`: ticks
+  overlap whenever a herdr call outlives the minute. Keep delivery state changes inside
+  `_deliver_due`/`_attempt`, and release the same `rem` dict the attempt mutated (state
+  set before a raise must reach disk). `claim()` links rather than renames so it can
+  never clobber another tick's claim.
 - Reminders are keyed on agent **session id**, not pane id (pane ids change).
 - Live install is symlinks (`install.sh`), so edits here take effect immediately,
   including on the next cron tick. Don't leave the script broken.

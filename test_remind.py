@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Self-checks for remind. Run: python3 test_remind.py"""
+import fcntl
 import json
 import os
 import subprocess
@@ -19,6 +20,11 @@ CTX = {"agent": "claude", "session": "sess-1", "cwd": "/tmp", "pane": "w1:p1", "
 def reset():
     for p in sorted(R.SPOOL.rglob("*"), reverse=True):
         p.unlink() if p.is_file() else p.rmdir()
+
+
+def leftovers():
+    """Reminder files still in the spool; the tick lock is not a reminder."""
+    return sorted(p.name for p in R.SPOOL.iterdir() if p.name != ".lock")
 
 
 def test_parse_duration():
@@ -152,7 +158,7 @@ def test_deliver_idle_verbatim():
     assert p[2] == "w1:p1"
     assert p[3].startswith("⏰ Reminder (set 1970-01-01 00:00 UTC): ")
     assert p[3].endswith(text)
-    assert list(R.SPOOL.glob("*.*")) == [] and f.emails == []
+    assert leftovers() == [] and f.emails == []
 
 
 def test_busy_retries():
@@ -191,7 +197,7 @@ def test_pane_gone_reopens():
     assert prompts(f)[0][2] == "w9:p1"
     assert len([c for c in f.calls if c[:2] == ("workspace", "create")]) == 1
     assert len(f.emails) == 1
-    assert list(R.SPOOL.glob("*.*")) == []
+    assert leftovers() == []
 
 
 def test_omp_reopen_uses_omp():
@@ -400,6 +406,240 @@ def test_ls_shows_rule_and_oneshot_unchanged():
     out = R.format_rows(R.rows(), now=utc(2026, 11, 15, 12), width=200)
     assert "↻ mon 09:00 weekly x" in out
     assert "  plain" in out and "↻ " not in out.splitlines()[1]
+
+
+# ---- robustness: nothing is lost or mis-handled silently (review pass) ----
+
+def test_corrupt_pending_quarantined_and_listed():
+    reset()
+    f = Fake([])
+    install(f)
+    (R.SPOOL / "deadbeef.json").write_text("{not json")
+    R.fire_due(10.0)
+    assert (R.SPOOL / "failed" / "deadbeef.json").exists()
+    assert not (R.SPOOL / "deadbeef.json").exists()
+    assert len(f.emails) == 1 and "unreadable" in f.emails[0][0]
+    rs = R.rows()
+    assert [r["state"] for r in rs] == ["corrupt"]  # visible, not silently dropped
+    out = R.format_rows(rs, now=10.0, width=200)
+    assert "corrupt" in out and "unreadable" in out
+    R.fire_due(20.0)  # already parked: no second email, no loop
+    assert len(f.emails) == 1
+
+
+def test_missing_fields_quarantined():
+    reset()
+    f = Fake([])
+    install(f)
+    (R.SPOOL / "cafebabe.json").write_text(json.dumps({"id": "cafebabe", "due": 1.0, "text": "x"}))
+    assert R._load(R.SPOOL / "cafebabe.json")[0] is None
+    R.fire_due(10.0)
+    assert (R.SPOOL / "failed" / "cafebabe.json").exists()
+    assert "missing session, agent, cwd, title" in f.emails[0][1]
+
+
+def test_bad_due_type_does_not_kill_tick():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    R.add("good", 0, CTX, now=0.0)
+    (R.SPOOL / "0bad0bad.json").write_text(json.dumps(
+        {"id": "0bad0bad", "text": "x", "due": "soon", "session": "s", "agent": "claude",
+         "cwd": "/tmp", "title": "t"}))
+    R.fire_due(10.0)
+    assert len(prompts(f)) == 1  # the healthy reminder still went out this tick
+    assert (R.SPOOL / "failed" / "0bad0bad.json").exists()
+
+
+def test_delivered_oneshot_leaves_nothing_and_stray_done_not_resent():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    R.add("x", 0, CTX, now=0.0)
+    R.fire_due(10.0)
+    assert leftovers() == []
+    (R.SPOOL / "aabbccdd.done").write_text("{}")  # crashed between rename and unlink
+    f2 = Fake([agent("idle")])
+    install(f2)
+    R.fire_due(20.0)
+    assert prompts(f2) == [] and not (R.SPOOL / "aabbccdd.done").exists()
+
+
+def test_cancel_rejects_traversal_and_clears_failed():
+    reset()
+    outside = Path(tempfile.mkdtemp()) / "victim.json"
+    outside.write_text("keep me")
+    assert R.cancel(f"../{outside.parent.name}/victim") is False
+    assert R.cancel("../../etc/hosts") is False
+    assert outside.exists()
+    rem = R.add("x", 0, CTX, now=0.0)
+    R._ensure_dir(R.SPOOL / "failed")
+    R._write(R.SPOOL / "failed" / f"{rem['id']}.json", rem)
+    assert R.cancel(rem["id"]) is True
+    assert not (R.SPOOL / "failed" / f"{rem['id']}.json").exists()
+    assert R.rows() == []
+
+
+def test_two_reminders_one_dead_session_share_the_pane():
+    reset()
+    f = Fake([])
+    install(f)
+    a = R.add("first", 0, CTX, now=0.0)
+    b = R.add("second", 0, CTX, now=0.0)
+    R.fire_due(10.0)
+    assert len([c for c in f.calls if c[:2] == ("workspace", "create")]) == 1
+    assert len(f.emails) == 1  # only the reminder that actually reopened it emails
+    for r in (a, b):
+        saved = json.loads((R.SPOOL / f"{r['id']}.json").read_text())
+        assert saved["reopened_pane"] == "w9:p1"
+    assert prompts(f) == []
+
+
+def test_capture_missing_pane_is_clean_error():
+    orig = R.herdr
+    R.herdr = lambda *a: {}
+    try:
+        R.capture("w1:p1")
+        raise AssertionError("no error")
+    except R.HerdrError as e:
+        assert "not found" in str(e)
+    finally:
+        R.herdr = orig
+
+
+def test_spool_files_are_private():
+    d = Path(tempfile.mkdtemp()) / "spool"  # fresh dir: umask would make it 0755
+    orig = R.SPOOL
+    R.SPOOL = d
+    try:
+        rem = R.add("secret text", 60, CTX, now=0.0)
+        assert os.stat(d).st_mode & 0o777 == 0o700
+        assert os.stat(d / f"{rem['id']}.json").st_mode & 0o777 == 0o600
+        R._ensure_dir(d / "failed")
+        assert os.stat(d / "failed").st_mode & 0o777 == 0o700
+    finally:
+        R.SPOOL = orig
+
+
+def test_tz_must_come_before_the_text():
+    reset()
+    os.environ["HERDR_PANE_ID"] = "w1:p1"
+    orig = R.capture
+    R.capture = lambda pane: dict(CTX)
+    try:
+        assert R.main(["every", "mon", "09:00", "--tz", "Europe/London", "weekly check"]) == 0
+        (p,) = R.SPOOL.glob("*.json")
+        saved = json.loads(p.read_text())
+        assert saved["repeat"]["tz"] == "Europe/London" and saved["text"] == "weekly check"
+        # an unquoted stray --tz is a loud error: never a silently-wrong zone, never eaten text
+        assert R.main(["every", "mon", "09:00", "review", "the", "--tz", "parser"]) == 2
+        assert R.main(["every", "mon", "09:00", "text", "--tz", "Europe/London"]) == 2
+        assert len(list(R.SPOOL.glob("*.json"))) == 1
+        # text that merely mentions --tz (one quoted argument) stays text
+        assert R.main(["every", "mon", "09:00", "review the --tz parser"]) == 0
+        assert sorted(json.loads(q.read_text())["text"] for q in R.SPOOL.glob("*.json")) == \
+            ["review the --tz parser", "weekly check"]
+    finally:
+        R.capture = orig
+
+
+def test_cancel_mid_delivery_does_not_resurrect():
+    for outcome in ("retry", "delivered"):
+        reset()
+        f = Fake([agent("idle")])
+        install(f)
+        rem = R.add("x", 0, CTX, now=0.0)
+        real = R.deliver
+
+        def cancelling(r, now, rid=rem["id"], o=outcome):
+            R.cancel(rid)  # the user cancels while this tick is mid-flight
+            return o
+
+        R.deliver = cancelling
+        try:
+            R.fire_due(10.0)
+        finally:
+            R.deliver = real
+        assert leftovers() == [], outcome
+
+
+def test_claim_never_clobbers_a_live_claim():
+    reset()
+    rem = R.add("x", 0, CTX, now=0.0)
+    p = R.SPOOL / f"{rem['id']}.json"
+    mine = R.claim(p)
+    assert mine is not None
+    # tick A is mid-release: it has written the .json back while its .firing still exists
+    R._write(p, rem)
+    assert R.claim(p) is None  # tick B must not take that name over
+    assert mine.exists()
+    mine.unlink()  # A finishes releasing
+    assert p.exists() and R.due_files(1.0) == [p]  # reminder survived the overlap
+
+
+def test_overlapping_tick_skips_instead_of_double_delivering():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    R.add("x", 0, CTX, now=0.0)
+    fd = os.open(R.SPOOL / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)  # pretend a slow tick is still running
+    try:
+        R.fire_due(10.0)
+        assert prompts(f) == []
+        assert len(list(R.SPOOL.glob("*.json"))) == 1
+    finally:
+        os.close(fd)
+    R.fire_due(20.0)  # lock released: delivered once
+    assert len(prompts(f)) == 1
+
+
+def test_series_and_oneshot_do_not_share_a_pane():
+    reset()
+    f = Fake([])
+    install(f)
+    R.add("one-shot", 0, CTX, now=utc(2026, 11, 16, 17))
+    R.add_repeat("series", rep([0]), CTX, now=utc(2026, 11, 15, 12))
+    R.fire_due(utc(2026, 11, 16, 17, 1))
+    # a resumed session and a fresh agent are not interchangeable
+    assert len([c for c in f.calls if c[:2] == ("workspace", "create")]) == 2
+    assert len(f.emails) == 2
+
+
+def test_load_rejects_bad_repeat_and_state():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    R.add("good", 0, CTX, now=0.0)
+    for name, extra in (("0bad0001", {"repeat": {"days": [], "time": "09:00", "tz": LA}}),
+                        ("0bad0002", {"repeat": {"days": [0], "time": "09:00", "tz": "Mars/Base"}}),
+                        ("0bad0003", {"repeat": {"days": [0], "time": "9am", "tz": LA}}),
+                        ("0bad0004", {"tried": "yesterday"})):
+        (R.SPOOL / f"{name}.json").write_text(json.dumps(
+            dict(CTX, id=name, due=0.0, text="x", created=0.0, **extra)))
+    R.fire_due(10.0)
+    assert len(prompts(f)) == 1  # the healthy reminder still went out this tick
+    for name in ("0bad0001", "0bad0002", "0bad0003", "0bad0004"):
+        assert (R.SPOOL / "failed" / f"{name}.json").exists(), name
+
+
+def test_clip_is_width_aware():
+    assert R._clip("abcdef", 6) == "abcdef"
+    assert R._clip("abcdef", 4) == "abc…"
+    wide = "日本語"  # 3 chars, 6 columns
+    assert R._clip(wide, 6) == wide
+    assert R._clip(wide, 5) == "日本…"  # never a half character
+    assert R._clip("a\u0301bc", 3) == "a\u0301bc"  # combining mark costs nothing
+    rs = [{"id": "abcd1234", "due": 0.0, "state": "pending", "agent": "claude", "cwd": "/tmp",
+           "text": "日本語" * 40}]
+    line = R.format_rows(rs, now=0.0, width=80).splitlines()[1]
+    assert sum(map(R._char_cols, line)) <= 80
+    assert all(sum(map(R._char_cols, l)) <= 20
+               for l in R.format_rows(rs, now=0.0, width=20).splitlines())  # header too
+    assert R._printable("a\tb\x1b[31mc\r") == "a b [31mc "
+    evil = dict(rs[0], text="x\x1b]0;pwn\x07", cwd="/tmp/\u65e5\u672c")
+    out = R.format_rows([evil], now=0.0, width=60).splitlines()[1]
+    assert "\x1b" not in out and "\x07" not in out
 
 
 if __name__ == "__main__":

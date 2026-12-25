@@ -29,9 +29,9 @@ Run from inside an agent's herdr pane (the agent normally does this itself via t
 ```bash
 remind 3h "check X"      # durations: 30m, 3h, 1d, 1h30m
 remind every mon 09:00 "weekly check"            # repeats; days: mon..sun, mon,thu, day, weekday, weekend
-remind every weekday 08:30 --tz Europe/London "…"   # zone override
+remind every weekday 08:30 --tz Europe/London "…"   # zone override, right before the text
 remind ls                # all tracked reminders + state (alias: list)
-remind cancel <id>       # ends a whole series too
+remind cancel <id>       # ends a whole series too; clears a failed/corrupt entry
 remind fire-due          # what cron runs every minute
 ```
 
@@ -45,14 +45,21 @@ b10fda8b  2026-11-16 17:29  in 23h58m   pending   claude@my-app           re-che
 
 Repeats show `↻ <rule>` before the text. States: `pending` (waiting), `firing` (being delivered now), `reopened` (session
 resumed in a new pane, waiting for it to go idle), `retrying` (delivery failing,
-user emailed), `failed` (gave up after 24h).
+user emailed), `failed` (gave up after 24h, or its file was unreadable), `corrupt`
+(a file that no longer parses — it is quarantined to `failed/` on the next tick and
+emailed, so it can never sit in the spool looking like it will still fire).
+`remind cancel <id>` deletes the entry in every state, `failed/` included. A reminder
+cancelled while a tick is mid-delivery may still get that one prompt (the tick already
+had it), but it is not written back: it never reappears.
 
 ### Recurring reminders
 
 - **Zone:** `REMIND_TZ` from the environment, else `~/.config/remind/env`
   (`REMIND_TZ=Europe/London`, say), else UTC with a warning. Each
   series stores its zone when created and follows daylight saving (a nonexistent
-  02:30 fires at 03:30; an ambiguous 01:30 fires once).
+  02:30 fires at 03:30; an ambiguous 01:30 fires once). `--tz ZONE` must sit
+  directly before the reminder text; a `--tz` anywhere else is an error rather
+  than a silently ignored option or a word eaten out of your text.
 - **Delivery:** to the original agent if its pane is open (waiting while busy),
   otherwise a **fresh** agent in the same folder, which the series then follows.
 - **Missed occurrences** (box down, agent busy) fire once, late, then the next one
@@ -71,18 +78,36 @@ The agent receives:
 1. `remind <dur> <text>` reads `HERDR_PANE_ID`, asks herdr for that pane's agent
    (`claude`/`omp`), its **session id**, cwd and title, and writes
    `~/.local/state/remind/<id>.json`.
-2. Cron runs `remind fire-due` every minute. For each overdue reminder:
-   - **Claim** it by renaming to `<id>.firing` (overlapping ticks can't double-send;
-     a `.firing` older than 10 min is assumed orphaned and re-picked).
+2. Cron runs `remind fire-due` every minute. The whole tick takes an exclusive `flock`
+   on `~/.local/state/remind/.lock`: a tick can outlive its minute (a herdr call is
+   allowed 180s), and two overlapping ticks could otherwise both reopen the same dead
+   session or race a claim against a release. The later tick then skips — it says so on
+   stderr and the running tick handles what is due. For each overdue reminder:
+   - **Claim** it by linking to `<id>.firing` and dropping `<id>.json` (atomic, and it
+     never clobbers a claim another tick holds; a `.firing` older than 10 min is assumed
+     orphaned and re-picked). A delivered
+     one-shot is renamed to `<id>.done` *before* it is unlinked, so a tick that dies
+     in that instant can't resend it; stray `.done` files are cleaned up next tick.
+   - **Unreadable file** (bad JSON, missing fields): moved to `failed/` with an email.
+     One bad file can never abort a tick or hide from `remind ls`.
    - **Live pane** with that session (looked up by session, since pane ids change):
      prompt it if `idle`/`done`; if `working`/`blocked`, retry next minute.
    - **Pane gone:** open a new herdr workspace in the same cwd, run
      `claude --resume <id>` / `omp --resume <path>`, email the user, and prompt
-     that pane on a later tick once it's idle.
+     that pane on a later tick once it's idle. Two reminders for the same dead
+     session share one reopened pane (never two agents on one session) — but only
+     when they want the same kind of pane: a one-shot resumes that session, a series
+     starts a fresh agent, and those are not interchangeable.
    - **Error** (herdr down, etc.): retry every minute; email once on first failure.
    - **24h overdue:** email a give-up notice, move to `failed/`.
 
+Every write is atomic (`tmp` + `rename`) and fsynced (file and directory), so a reminder
+the CLI confirmed survives a power cut, not just a clean reboot.
+
 Emails go through a command named `emailme` (`emailme -s <subject>`, body on stdin; skipped\nif it is not installed) and are best-effort; they never block delivery.
+
+State is private: the spool dir is `0700` and reminder files `0600` (reminder text can
+carry URLs, tokens, or anything else you pasted into a prompt).
 
 ## Install
 
@@ -94,7 +119,11 @@ Requires: Python 3 (stdlib only), herdr, cron, and optionally `emailme`.
 
 Idempotent. It symlinks `remind` into `~/.local/bin`, symlinks `skill/` to
 `~/.claude/skills/remind` (Claude Code, OpenCode and omp all load that dir), and
-adds the every-minute cron entry with `PATH` and `HERDR_SOCKET_PATH` set.
+adds the every-minute cron entry with `PATH`, `HERDR_SOCKET_PATH` and `REMIND_DIR`
+set (cron has no shell env, so a custom `REMIND_DIR` must be pinned here or cron
+would read the default spool and never fire anything). Re-running repairs a stale
+entry (if `HOME`/`PATH`/`HERDR_SOCKET_PATH`/`REMIND_DIR` moved) without touching your
+other cron lines.
 
 ## Files
 
@@ -104,7 +133,7 @@ adds the every-minute cron entry with `PATH` and `HERDR_SOCKET_PATH` set.
 | `test_remind.py` | Self-checks, herdr/emailme stubbed: `python3 test_remind.py`. |
 | `skill/SKILL.md` | Tells agents when/how to use `remind`. |
 | `install.sh` | Installer. |
-***REMOVED******REMOVED***| `~/.local/state/remind/` | Runtime: reminders, `failed/`, `remind.log`. |
+***REMOVED******REMOVED***| `~/.local/state/remind/` | Runtime: reminders, `failed/`, `remind.log`, `.lock` (tick lock). |
 
 ## Troubleshooting
 
@@ -114,10 +143,20 @@ adds the every-minute cron entry with `PATH` and `HERDR_SOCKET_PATH` set.
   lands on the next tick.
 - **Stuck in `pending` past due:** the agent is busy (`working`/`blocked`). It's
   delivered once the agent goes idle.
-- **Cancel a stuck one:** `remind cancel <id>`.
+- **Cancel a stuck one:** `remind cancel <id>` (also clears its `failed/` copy).
+- **`corrupt` in `remind ls`:** the file doesn't parse, so it can't be delivered. It was
+  moved to `~/.local/state/remind/failed/` and you were emailed; inspect or
+  `remind cancel <id>` it. Re-create the reminder if you still need it.
 
 ## Limits (deliberate)
 
 No clock-time one-shots, no cron syntax or intervals or monthly rules, no skip-once,
 one host only. Add when needed.
 ***REMOVED***
+Delivery is **at-least-once**: if herdr accepts a prompt but the call then fails, or the
+tick dies before the reminder file is retired, the reminder is sent again. A duplicate
+prompt is the deliberate price of never losing one silently.
+
+`failed/` and `remind.log` grow until you clear them (`remind cancel <id>` removes one
+failed entry). A reminder is only ever in a `.json`, `.firing`, `.done` or `failed/` file,
+and `.lock` is the tick lock — nothing else lives in the spool.

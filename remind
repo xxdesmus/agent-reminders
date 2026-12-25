@@ -4,7 +4,7 @@
     remind 3h "check whether the deploy finished"
     remind every mon 09:00 "weekly: review open PRs"   # days: mon..sun,a,b | day | weekday | weekend
     remind every weekday 08:30 --tz Europe/London "..."   # default zone: REMIND_TZ (env or ~/.config/remind/env), else UTC
-    remind ls                # all tracked: pending, firing, reopened, retrying, failed
+    remind ls                # all tracked: pending, firing, reopened, retrying, failed, corrupt
     remind cancel <id>
     remind fire-due          # cron, every minute
 
@@ -13,6 +13,7 @@ fire-due finds the agent's live pane by session id and prompts it; if the
 pane is gone it reopens the session in a new herdr workspace and emails you.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
@@ -33,6 +35,9 @@ DAY_SETS = {"day": list(range(7)), "weekday": [0, 1, 2, 3, 4], "weekend": [5, 6]
 STALE_FIRING = 600   # a .firing file this old means its fire-due run died
 GIVE_UP = 86400      # seconds overdue before we stop trying
 RESUME = {"claude": "claude", "omp": "omp"}
+# A reminder file we cannot fully read is undeliverable: park it in failed/ and email,
+# never leave it sitting in the spool looking like it will still fire.
+REQUIRED = ("id", "text", "session", "agent", "cwd", "title")
 
 
 class HerdrError(Exception):
@@ -133,7 +138,10 @@ def emailme(subject, body):
 
 
 def capture(pane_id):
-    p = herdr("pane", "get", pane_id)["pane"]
+    try:
+        p = herdr("pane", "get", pane_id)["pane"]
+    except KeyError as e:  # herdr answered but knows no such pane (stale HERDR_PANE_ID)
+        raise HerdrError(f"pane {pane_id} not found") from e
     session = (p.get("agent_session") or {}).get("value")
     if p.get("agent") not in RESUME or not session:
         raise HerdrError(f"pane {pane_id} has no claude/omp agent session")
@@ -141,23 +149,89 @@ def capture(pane_id):
             "pane": pane_id, "title": p.get("terminal_title_stripped") or p["agent"]}
 
 
+def _chmod(path, mode):
+    try:
+        os.chmod(path, mode)
+    except OSError:  # e.g. a mount with no permissions; not worth failing a delivery over
+        pass
+
+
+def _ensure_dir(path):
+    """Spool dirs are private: reminder text can carry secrets (URLs, tokens). Chmod even
+    when the dir exists: installers/older versions may have left it group/world readable."""
+    if not path.is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+    _chmod(path, 0o700)
+    return path
+
+
+def _load(p):
+    """(reminder, error). Never raises: one bad file must not kill a whole cron tick
+    or `remind ls`, and it must not go unnoticed either (fire_due quarantines it)."""
+    try:
+        rem = json.loads(p.read_text())
+        if not isinstance(rem, dict):
+            raise ValueError("not a JSON object")
+        if not isinstance(rem.get("due"), (int, float)):
+            raise ValueError("'due' missing or not a number")
+        bad = [k for k in REQUIRED if not isinstance(rem.get(k), str) or not rem[k]]
+        if bad:
+            raise ValueError("missing " + ", ".join(bad))
+        rep = rem.get("repeat")
+        if rep is not None:  # fire_due uses these outside any guard, so validate here
+            if not isinstance(rep, dict) or not isinstance(rep.get("days"), list) \
+                    or not rep["days"] or any(d not in range(7) for d in rep["days"]) \
+                    or not isinstance(rep.get("time"), str):
+                raise ValueError("bad 'repeat' (need days/time/tz)")
+            parse_hhmm(rep["time"])
+            check_tz(rep["tz"] if isinstance(rep.get("tz"), str) else "")
+        for k in ("tried", "first_fail"):
+            if rem.get(k) is not None and not isinstance(rem[k], (int, float)):
+                raise ValueError(f"'{k}' is not a number")
+        return rem, None
+    except (OSError, ValueError) as e:
+        return None, e
+
+
 def _write(path, rem):
+    """Atomic *and* durable: the CLI tells the user the reminder is set, and it has to
+    survive a reboot, so the file and the rename are fsynced before we return."""
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rem, indent=1))
+    with open(tmp, "w") as f:
+        f.write(json.dumps(rem, indent=1))
+        f.flush()
+        os.fsync(f.fileno())
+    _chmod(tmp, 0o600)
     os.replace(tmp, path)
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _new_id():
+    """Id that collides with neither a pending nor a failed file: a reused id would make
+    `cancel <id>` (and the .json/.firing pair) hit two different reminders."""
+    for _ in range(10):
+        rid = secrets.token_hex(4)
+        if not any((SPOOL / f"{rid}{s}").exists() for s in (".json", ".firing", ".done")) \
+                and not (SPOOL / "failed" / f"{rid}.json").exists():
+            return rid
+    return secrets.token_hex(8)  # 2^-32 three times over: widen instead of spinning
 
 
 def add(text, seconds, ctx, now):
-    SPOOL.mkdir(parents=True, exist_ok=True)
-    rem = {"id": secrets.token_hex(4), "created": now, "due": now + seconds,
+    _ensure_dir(SPOOL)
+    rem = {"id": _new_id(), "created": now, "due": now + seconds,
            "text": text, "first_fail": None, **ctx}
     _write(SPOOL / f"{rem['id']}.json", rem)
     return rem
 
 
 def add_repeat(text, repeat, ctx, now):
-    SPOOL.mkdir(parents=True, exist_ok=True)
-    rem = {"id": secrets.token_hex(4), "created": now, "due": next_due(repeat, now),
+    _ensure_dir(SPOOL)
+    rem = {"id": _new_id(), "created": now, "due": next_due(repeat, now),
            "text": text, "first_fail": None, "repeat": repeat, **ctx}
     _write(SPOOL / f"{rem['id']}.json", rem)
     return rem
@@ -168,11 +242,9 @@ def due_files(now):
         return []
     out = []
     for p in SPOOL.glob("*.json"):
-        try:
-            if json.loads(p.read_text())["due"] <= now:
-                out.append(p)
-        except (OSError, ValueError, KeyError):
-            continue
+        rem, _ = _load(p)  # unreadable ones are quarantined by fire_due, never fatal here
+        if rem is not None and rem["due"] <= now:
+            out.append(p)
     wall = time.time()
     for p in SPOOL.glob("*.firing"):
         try:
@@ -183,32 +255,70 @@ def due_files(now):
                     out.append(p)
         except OSError:
             continue
+    for p in SPOOL.glob("*.done"):
+        try:
+            p.unlink()  # delivered but not yet removed; see fire_due
+        except OSError:
+            continue
     return sorted(out)
 
 
 def claim(p):
+    """Take ownership of a due file without ever clobbering another tick's claim: a plain
+    rename to .firing overwrites one silently, and the other tick's later unlink would then
+    delete the reminder. os.link is atomic and fails if that claim already exists."""
     dst = p.with_suffix(".firing")
+    if p == dst:  # a stale .firing re-picked: we already hold the name
+        os.utime(dst)
+        return dst
     try:
-        os.rename(p, dst)
-        os.utime(dst)  # fresh mtime marks it as in-flight
-    except FileNotFoundError:
+        os.link(p, dst)
+    except (FileExistsError, FileNotFoundError):
         return None
+    except OSError:  # no hard links on this filesystem: rename, accepting the rare race
+        try:
+            os.rename(p, dst)
+        except FileNotFoundError:
+            return None
+    else:
+        p.unlink()
+    os.utime(dst)  # fresh mtime marks it as in-flight
     return dst
 
 
 def release(firing, rem):
+    """Write the reminder back and drop the claim. If the claim is gone the user cancelled it
+    while this tick was working: it stays cancelled, we never resurrect it."""
+    if not firing.exists():
+        return
     _write(SPOOL / f"{rem['id']}.json", rem)
     firing.unlink(missing_ok=True)
 
 
 def cancel(rid):
+    if not re.fullmatch(r"[0-9a-f]{4,}", rid):  # ids are hex; an id must never leave the spool
+        return False
     hit = False
-    for suf in (".json", ".firing"):
-        p = SPOOL / f"{rid}{suf}"
+    for p in (SPOOL / f"{rid}.json", SPOOL / f"{rid}.firing", SPOOL / f"{rid}.done",
+              SPOOL / "failed" / f"{rid}.json"):
         if p.exists():
             p.unlink()
             hit = True
     return hit
+
+
+def quarantine(path, reason):
+    """Park an unusable reminder file in failed/ and email. Anti-goal: no silent loss —
+    a file we cannot read must not sit in the spool forever pretending it will fire."""
+    dst = _ensure_dir(SPOOL / "failed") / f"{path.stem}.json"
+    try:
+        os.replace(path, dst)
+    except OSError as e:
+        print(f"remind: cannot quarantine {path.name}: {e}", file=sys.stderr)
+        return
+    emailme(f"remind: unreadable reminder file {dst.name}",
+            f"Moved {path.name} to {dst} ({reason}). It could not be delivered; `remind ls` "
+            f"lists it as failed. Inspect it, then `remind cancel {path.stem}`.")
 
 
 def message(rem):
@@ -252,41 +362,67 @@ def deliver(rem, now):
         if rem.get("repeat") and new:  # series follows its newest agent
             rem["session"], rem["pane"] = new, a["pane_id"]
         return "delivered"
+    pane = sibling_pane(rem)
+    if pane:
+        # Another reminder already opened a pane for this session with the same semantics:
+        # wait on that one instead of resuming the same session a second time (two agents
+        # on one session).
+        rem["reopened_pane"] = pane
+        return "waiting"
     # Don't prompt now: herdr needs a few seconds to detect the resumed agent.
     reopen(rem)
     return "reopened"
 
 
+def sibling_pane(rem):
+    """A pane an earlier tick already opened for the same session *and* the same reopen
+    semantics: a one-shot resumes that session, a series starts a fresh agent, so sharing
+    across the two would deliver a reminder into the wrong agent entirely."""
+    for p in SPOOL.glob("*.json"):
+        sib, _ = _load(p)
+        if (sib and sib["id"] != rem["id"] and sib.get("reopened_pane")
+                and sib["session"] == rem["session"] and sib["agent"] == rem["agent"]
+                and bool(sib.get("repeat")) == bool(rem.get("repeat"))):
+            return sib["reopened_pane"]
+    return None
+
+
 def fire_due(now):
+    """One cron tick. Ticks overlap whenever a slow herdr call outlives the minute, and two
+    ticks running this concurrently can each reopen the same dead session or race a claim
+    against a release, so the whole tick runs under an exclusive lock (flock: the kernel
+    drops it even if this process is killed)."""
+    if not SPOOL.is_dir():
+        return  # nothing scheduled yet (or the state dir was removed)
+    _ensure_dir(SPOOL)  # self-heal a spool an older install left group/world readable
+    fd = os.open(SPOOL / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:  # the other tick is still working; it will handle what is due
+            print("remind: another fire-due tick is still running; skipping", file=sys.stderr)
+            return
+        _deliver_due(now)
+    finally:
+        os.close(fd)
+
+
+def _deliver_due(now):
+    for p in sorted(SPOOL.glob("*.json")):
+        rem, err = _load(p)
+        if rem is None:
+            quarantine(p, str(err))
     for p in due_files(now):
         firing = claim(p)
         if firing is None:
             continue
-        try:
-            rem = json.loads(firing.read_text())
-        except (OSError, ValueError) as e:
-            print(f"remind: unreadable {firing.name}: {e}", file=sys.stderr)
-            continue
-        if rem.get("repeat"):
-            # Series: 24h counts from the first attempt, so an occurrence missed while the
-            # box was down still gets delivered once, late.
-            rem.setdefault("tried", now)
-        if rem.get("repeat") and now - rem["tried"] > GIVE_UP:
-            emailme(f"remind: gave up on '{rem['title']}' this time",
-                    f"Could not deliver for 24h; skipping to the next occurrence.\n\n{message(rem)}")
-            reschedule(firing, rem, now)
-            continue
-        if not rem.get("repeat") and now - rem["due"] > GIVE_UP:
-            (SPOOL / "failed").mkdir(exist_ok=True)
-            _write(SPOOL / "failed" / f"{rem['id']}.json", rem)
-            firing.unlink(missing_ok=True)
-            emailme(f"remind: gave up on '{rem['title']}'",
-                    f"Could not deliver for 24h. Reminder was:\n\n{rem['text']}\n\n"
-                    f"Agent {rem['agent']} session {rem['session']} in {rem['cwd']}.")
+        rem, err = _load(firing)
+        if rem is None:
+            quarantine(firing, str(err))
             continue
         try:
-            outcome = deliver(rem, now)
-        except Exception as e:  # noqa: BLE001 — any failure = retry next tick, never drop
+            _attempt(rem, firing, now)
+        except Exception as e:  # noqa: BLE001 — one odd file must never wedge the tick
             print(f"remind: {rem['id']} failed: {e}", file=sys.stderr)
             if rem.get("first_fail") is None:
                 rem["first_fail"] = now
@@ -294,21 +430,51 @@ def fire_due(now):
                         f"Will keep retrying every minute for 24h.\n\nError: {e}\n\n"
                         f"Reminder: {rem['text']}")
             release(firing, rem)
-            continue
-        print(f"remind: {rem['id']} {outcome}", file=sys.stderr)
-        if outcome == "delivered":
-            if rem.get("repeat"):
-                reschedule(firing, rem, now)
-            else:
-                firing.unlink(missing_ok=True)
-            continue
-        release(firing, rem)  # retry, or reopened and waiting for the agent to go idle
-        if outcome == "reopened":
-            emailme(f"remind: reopened '{rem['title']}'",
-                    f"Its pane was gone, so I {'started a fresh' if rem.get('repeat') else 'resumed the'} "
-                    f"{rem['agent']} {'agent' if rem.get('repeat') else 'session'} in new herdr "
-                    f"workspace pane {rem['reopened_pane']} ({rem['cwd']}). It gets this prompt "
-                    f"once idle (if it's stuck on a prompt, answer it there):\n\n{message(rem)}")
+
+
+def _attempt(rem, firing, now):
+    """Deliver, retry, reschedule or give up on one claimed reminder. State it set here
+    (`tried`, `first_fail`) must reach the released file even if it raises, so the caller
+    releases this same dict rather than re-reading the file."""
+    if rem.get("repeat"):
+        # Series: 24h counts from the first attempt, so an occurrence missed while the
+        # box was down still gets delivered once, late.
+        rem.setdefault("tried", now)
+    if rem.get("repeat") and now - rem["tried"] > GIVE_UP:
+        emailme(f"remind: gave up on '{rem['title']}' this time",
+                f"Could not deliver for 24h; skipping to the next occurrence.\n\n{message(rem)}")
+        reschedule(firing, rem, now)
+        return
+    if not rem.get("repeat") and now - rem["due"] > GIVE_UP:
+        _ensure_dir(SPOOL / "failed")
+        _write(SPOOL / "failed" / f"{rem['id']}.json", rem)
+        firing.unlink(missing_ok=True)
+        emailme(f"remind: gave up on '{rem['title']}'",
+                f"Could not deliver for 24h. Reminder was:\n\n{rem['text']}\n\n"
+                f"Agent {rem['agent']} session {rem['session']} in {rem['cwd']}.")
+        return
+    outcome = deliver(rem, now)
+    print(f"remind: {rem['id']} {outcome}", file=sys.stderr)
+    if outcome == "delivered":
+        if rem.get("repeat"):
+            reschedule(firing, rem, now)
+        else:
+            # Rename before unlinking: if we die in between, the reminder is already out of
+            # the *.firing namespace, so the stale-firing re-pick can't resend it.
+            done = firing.with_suffix(".done")
+            try:
+                os.rename(firing, done)
+            except FileNotFoundError:
+                return  # cancelled mid-delivery: the reminder is gone on purpose
+            done.unlink(missing_ok=True)
+        return
+    release(firing, rem)  # retry, or reopened and waiting for the agent to go idle
+    if outcome == "reopened":
+        emailme(f"remind: reopened '{rem['title']}'",
+                f"Its pane was gone, so I {'started a fresh' if rem.get('repeat') else 'resumed the'} "
+                f"{rem['agent']} {'agent' if rem.get('repeat') else 'session'} in new herdr "
+                f"workspace pane {rem['reopened_pane']} ({rem['cwd']}). It gets this prompt "
+                f"once idle (if it's stuck on a prompt, answer it there):\n\n{message(rem)}")
 
 
 def reschedule(firing, rem, now):
@@ -321,13 +487,15 @@ def reschedule(firing, rem, now):
 
 
 def rows():
-    """Every tracked reminder with a state, soonest due first."""
+    """Every tracked reminder with a state, soonest due first. Unreadable files are listed
+    too (state `corrupt`): they are the one thing that must never be invisible."""
     out = []
     for pat, base in (("*.json", "pending"), ("*.firing", "firing"), ("failed/*.json", "failed")):
         for p in SPOOL.glob(pat):
-            try:
-                r = json.loads(p.read_text())
-            except (OSError, ValueError):
+            r, err = _load(p)
+            if r is None:
+                out.append({"id": p.stem, "due": None, "state": "corrupt", "agent": "?",
+                            "cwd": "?", "text": f"unreadable ({err})"})
                 continue
             state = base
             if base == "pending" and r.get("reopened_pane"):
@@ -335,7 +503,7 @@ def rows():
             elif base == "pending" and r.get("first_fail"):
                 state = "retrying"
             out.append({**r, "state": state})
-    return sorted(out, key=lambda r: r["due"])
+    return sorted(out, key=lambda r: (r["due"] is None, r["due"] or 0))
 
 
 def _rel(secs):
@@ -344,20 +512,55 @@ def _rel(secs):
     return f"{d}d{h}h" if d else f"{h}h{m}m" if h else f"{m}m"
 
 
+def _char_cols(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _printable(s):
+    """Control characters out: reminder text is attacker-influenced, and `remind ls` output
+    must not be able to move the cursor, colour the terminal, or fake a row."""
+    return "".join(" " if unicodedata.category(c) == "Cc" else c for c in s)
+
+
+def _pad(s, n):
+    """Pad to n terminal columns (wide chars count 2), not n characters."""
+    return s + " " * max(0, n - sum(map(_char_cols, s)))
+
+
+def _clip(line, width):
+    """Truncate to `width` terminal columns (wide/emoji count 2) so columns stay aligned
+    and a wide character is never cut in half."""
+    if sum(map(_char_cols, line)) <= width:
+        return line
+    out, w = [], 0
+    for c in line:
+        n = _char_cols(c)
+        if w + n > width - 1:  # leave room for the ellipsis
+            break
+        out.append(c)
+        w += n
+    return "".join(out) + "…"
+
+
 def format_rows(rs, now, width=120):
     if not rs:
         return "no reminders"
     head = f"DUE ({time.strftime('%Z')})"  # box-local; a series' own zone is in its rule
-    lines = [f"{'ID':<8}  {head:<16}  {'WHEN':<10}  {'STATE':<8}  {'AGENT':<22}  TEXT"]
+    lines = [_clip(f"{'ID':<8}  {head:<16}  {'WHEN':<10}  {'STATE':<8}  {'AGENT':<22}  TEXT",
+                   width)]  # clipped too: a narrow terminal still gets whole lines
     for r in rs:
-        d = r["due"] - now
-        when = f"in {_rel(d)}" if d > 0 else f"{_rel(d)} ago"
-        due = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["due"]))
-        who = f"{r['agent']}@{Path(r['cwd']).name}"[:22]
+        if r["due"] is None:  # corrupt: no due date to show
+            due = when = "?"
+        else:
+            d = r["due"] - now
+            when = f"in {_rel(d)}" if d > 0 else f"{_rel(d)} ago"
+            due = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["due"]))
+        who = _pad(_clip(f"{r['agent']}@{Path(r['cwd']).name}", 22), 22)
         text = f"↻ {rule(r['repeat'])} {r['text']}" if r.get("repeat") else r["text"]
-        line = f"{r['id']:<8}  {due:<16}  {when:<10}  {r['state']:<8}  {who:<22}  {text}"
-        line = line.replace("\n", " ")
-        lines.append(line if len(line) <= width else line[: width - 1] + "…")
+        line = f"{r['id']:<8}  {due:<16}  {when:<10}  {r['state']:<8}  {who}  {text}"
+        lines.append(_clip(_printable(line.replace("\n", " ")), width))
     return "\n".join(lines)
 
 
@@ -372,7 +575,10 @@ def main(argv):
     if cmd in ("ls", "list"):
         print(format_rows(rows(), time.time(), shutil.get_terminal_size((120, 24)).columns))
         return 0
-    if cmd == "cancel" and len(argv) == 2:
+    if cmd == "cancel":
+        if len(argv) != 2:
+            print("remind: usage: remind cancel <id>", file=sys.stderr)
+            return 2
         if cancel(argv[1]):
             print(f"cancelled {argv[1]}")
             return 0
@@ -381,14 +587,19 @@ def main(argv):
     repeat = None
     try:
         if cmd == "every":
-            rest = argv[3:]
             if len(argv) < 3:
                 raise ValueError("usage: remind every <days> <HH:MM> [--tz ZONE] <text...>")
-            if rest[:1] == ["--tz"]:
+            rest = list(argv[3:])
+            tz = None
+            if rest[:1] == ["--tz"]:  # documented position: right before the text
                 if len(rest) < 2:
                     raise ValueError("--tz needs a zone")
                 tz, rest = check_tz(rest[1]), rest[2:]
-            else:
+            elif "--tz" in rest:
+                # Never guess: reading it anywhere would eat words out of the reminder text,
+                # and ignoring it there would silently schedule in the wrong zone.
+                raise ValueError("--tz must come before the reminder text")
+            if tz is None:
                 tz, fell_back = default_tz()
                 if fell_back:
                     print(f"remind: warning: no REMIND_TZ set (env or {CONFIG}); using UTC",
