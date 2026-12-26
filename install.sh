@@ -6,11 +6,52 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${HOME}/.local/bin"
 STATE="${REMIND_DIR:-${HOME}/.local/state/remind}"
 SOCK="${HERDR_SOCKET_PATH:-${HOME}/.config/herdr/herdr.sock}"
+FORCE="${1:-}"
+
+case "$HOME$STATE$SOCK" in
+  *$'\n'*) echo "error: HOME/REMIND_DIR/HERDR_SOCKET_PATH must not contain a newline" >&2; exit 2 ;;
+esac
+
+# A destination is ours only if absent or already a symlink pointing into this checkout
+# (or another remind checkout). Refuse to clobber an unrelated file or directory.
+link_into() {  # link_into <source> <dest> <what>
+  local src="$1" dst="$2" what="$3"
+  if [ -e "$dst" ] && [ ! -L "$dst" ]; then
+    if [ "$FORCE" = "--force" ]; then
+      echo "replacing existing $dst (--force)" >&2
+      rm -rf -- "$dst"
+    else
+      echo "error: $dst exists and is not a symlink ($what); re-run with --force to replace it" >&2
+      exit 1
+    fi
+  fi
+  if [ -L "$dst" ]; then
+    # Ours only if it points at a remind checkout (a dir holding herdr-plugin.toml).
+    if [ ! -f "$(dirname "$(readlink -f "$dst" 2>/dev/null || echo /nonexistent)")/herdr-plugin.toml" ]; then
+      if [ "$FORCE" = "--force" ]; then rm -f -- "$dst"
+      else echo "error: $dst is a symlink to $(readlink "$dst"), not ours (--force to replace)" >&2; exit 1; fi
+    fi
+  fi
+  ln -sfn -- "$src" "$dst"
+}
+
+# Install a copy, not a symlink into the plugin root: herdr manages (and later removes)
+# versioned plugin checkouts, so a symlink there would break on update/uninstall.
+install_file() {  # install_file <source> <dest>
+  local src="$1" dst="$2"
+  if [ -e "$dst" ] && [ ! -L "$dst" ] && ! cmp -s "$src" "$dst" && [ "$FORCE" != "--force" ]; then
+    echo "error: $dst exists and differs; re-run with --force to overwrite it" >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$dst")"
+  cp -f --remove-destination -- "$src" "$dst"
+  chmod 755 "$dst"
+}
 
 mkdir -p "$BIN" "$STATE"
 chmod 700 "$STATE"   # reminder text can carry secrets
-ln -sfn "$REPO/remind" "$BIN/remind"
-echo "linked $BIN/remind -> $REPO/remind"
+install_file "$REPO/remind" "$BIN/remind"
+echo "installed $BIN/remind (copy of $REPO/remind)"
 
 # The skill has to sit in each harness's *own* user skills dir. A home-level ~/.claude/skills
 # is read by Claude Code only: omp's claude/codex/opencode providers load those dirs from a
@@ -26,7 +67,11 @@ link_skill() {
     return 0
   fi
   mkdir -p "$dir"
-  ln -sfn "$REPO/skill" "$dir/remind"
+  if [ -d "$dir/remind" ] && [ ! -L "$dir/remind" ]; then
+    if [ "$FORCE" = "--force" ]; then rm -rf -- "$dir/remind"
+    else echo "error: $dir/remind is a directory, not a symlink; re-run with --force to replace it" >&2; exit 1; fi
+  fi
+  link_into "$REPO/skill" "$dir/remind" "skill"
   echo "linked $dir/remind -> $REPO/skill"
 }
 link_skill "${HOME}/.agents/skills" ""                                    # omp, Pi, Gemini CLI, Copilot, Grok
@@ -35,23 +80,30 @@ link_skill "${HOME}/.codex/skills" "${HOME}/.codex"                       # Code
 link_skill "${HOME}/.config/opencode/skills" "${HOME}/.config/opencode"   # opencode
 link_skill "${HOME}/.gemini/config/skills" "${HOME}/.gemini/config"       # Antigravity (agy)
 
-CRON="* * * * * PATH=${BIN}:/usr/local/bin:/usr/bin:/bin HERDR_SOCKET_PATH=${SOCK} REMIND_DIR=${STATE} HOME=${HOME} remind fire-due >> ${STATE}/remind.log 2>&1"
-COMMENT="# universalRemind: deliver due agent reminders (see ${REPO})"
-# Re-running must also repair a stale entry (HOME/PATH/HERDR_SOCKET_PATH may have moved),
-# so drop any previous remind lines and re-add the current one. Other lines are kept.
+# Quote each value for the shell and escape % (cron turns an unescaped % into a newline).
+shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+cronq() { shq "$1" | sed 's/%/\\%/g'; }
+CRON="* * * * * PATH=$(cronq "${BIN}:/usr/local/bin:/usr/bin:/bin") HERDR_SOCKET_PATH=$(cronq "$SOCK") REMIND_DIR=$(cronq "$STATE") HOME=$(cronq "$HOME") remind fire-due >> $(cronq "${STATE}/remind.log") 2>&1"
+BEGIN="# >>> universalRemind (managed: do not edit between these markers)"
+END="# <<< universalRemind"
+# Re-running must repair a stale entry (HOME/PATH/HERDR_SOCKET_PATH may have moved).
+# Only our own marker block is replaced; every other crontab line is kept byte-for-byte.
 existing="$(crontab -l 2>/dev/null || true)"
-have="$(printf '%s\n' "$existing" | grep -cF "remind fire-due" || true)"
-if [ "$have" = 1 ] && printf '%s\n' "$existing" | grep -qxF "$CRON" \
-   && printf '%s\n' "$existing" | grep -qxF "$COMMENT"; then
-  echo "cron entry already present"   # exact line, wherever it sits: leave the file alone
+# Drop the pre-marker entry this script used to write (exact old shape only: a user's own
+# "remind fire-due" line without our env assignments is left alone).
+existing="$(printf '%s\n' "$existing" | grep -vE '^# universalRemind: deliver due agent reminders \(see |^\* \* \* \* \* PATH=.*HERDR_SOCKET_PATH=.*REMIND_DIR=.* remind fire-due >> ' || true)"
+managed="$(printf '%s\n' "$existing" | awk -v b="$BEGIN" -v e="$END" '
+  $0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip { print }')"
+block="$(printf '%s\n' "$existing" | awk -v b="$BEGIN" -v e="$END" '
+  $0 == b { skip = 1; next } $0 == e { skip = 0; next } skip { print }')"
+if [ "$block" = "$CRON" ]; then
+  echo "cron entry already present"
 else
-  # Replace (or add) our entry without touching any other line: re-running must also
-  # repair a stale one, since HOME/PATH/HERDR_SOCKET_PATH may have moved.
-  clean="$(printf '%s\n' "$existing" | grep -vF "remind fire-due" | grep -vF "universalRemind: deliver due" || true)"
   {
-    if [ -n "$clean" ]; then printf '%s\n' "$clean"; fi
-    echo "$COMMENT"
+    if [ -n "$managed" ]; then printf '%s\n' "$managed"; fi
+    echo "$BEGIN"
     echo "$CRON"
+    echo "$END"
   } | crontab -
   echo "cron entry installed/updated"
 fi

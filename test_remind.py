@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,8 @@ class Fake:
             return {"agents": self.agents}
         if args[:2] == ("workspace", "create"):
             return {"workspace": {"workspace_id": "w9"}, "root_pane": {"pane_id": "w9:p1"}}
+        if args[:2] == ("pane", "get"):
+            return {"pane": {"pane_id": args[2], "agent_status": "working"}}
         return {}
 
     def emailme(self, subject, body):
@@ -921,16 +924,262 @@ def test_omp_status_reads_session_tail(tmp_path=None):
 
 def test_tmux_cli_uses_TMUX_PANE_when_no_herdr():
     reset()
-    env = {k: v for k, v in os.environ.items() if k != "HERDR_PANE_ID"}
-    env["TMUX_PANE"] = "%1"
-    orig = R._tmux_capture
+    os.environ.pop("HERDR_PANE_ID", None)
+    os.environ["TMUX_PANE"] = "%1"
+    orig, orig_h = R._tmux_capture, R.herdr
+
+    def no_herdr(*a):
+        raise AssertionError("herdr must not be called in tmux mode")
+
     R._tmux_capture = lambda pane: tmux_ctx(pane=pane)
+    R.herdr = no_herdr
     try:
-        r = subprocess.run([sys.executable, str(HERE / "remind"), "1h", "x"], env=env,
-                           capture_output=True, text=True)
-        assert r.returncode == 2 and "remind" in r.stderr.lower() or r.returncode == 0
+        assert R.main(["1h", "from tmux"]) == 0
     finally:
-        R._tmux_capture = orig
+        R._tmux_capture, R.herdr = orig, orig_h
+        os.environ.pop("TMUX_PANE", None)
+    (p,) = list(R.SPOOL.glob("*.json"))
+    saved = json.loads(p.read_text())
+    assert saved["backend"] == "tmux" and saved["pane"] == "%1" and saved["text"] == "from tmux"
+
+
+def test_herdr_wins_over_tmux():
+    reset()
+    os.environ["HERDR_PANE_ID"] = "w1:p1"
+    os.environ["TMUX_PANE"] = "%9"
+    orig = R.capture
+    R.capture = lambda pane: dict(CTX, pane=pane)
+    try:
+        assert R.main(["1h", "from herdr"]) == 0
+    finally:
+        R.capture = orig
+        os.environ.pop("HERDR_PANE_ID", None)
+        os.environ.pop("TMUX_PANE", None)
+    (p,) = list(R.SPOOL.glob("*.json"))
+    saved = json.loads(p.read_text())
+    assert "backend" not in saved and saved["pane"] == "w1:p1"
+
+
+# ---- red-team fixes ----
+
+def test_load_rejects_nonfinite_and_unknown_agent_backend():
+    reset()
+    base = dict(CTX, id="aaaa0001", due=0.0, text="x", created=0.0)
+    for val in ("NaN", "Infinity", "-Infinity"):
+        p = R.SPOOL / "aaaa0001.json"
+        p.write_text(json.dumps(base).replace('"due": 0.0', f'"due": {val}'))
+        assert R._load(p)[0] is None, val
+        p.write_text(json.dumps(base).replace('"created": 0.0', f'"created": {val}'))
+        assert R._load(p)[0] is None, val
+    p.write_text(json.dumps(dict(base, agent="bash")))
+    assert R._load(p)[0] is None
+    p.write_text(json.dumps(dict(base, backend="nope")))
+    assert R._load(p)[0] is None
+    p.write_text(json.dumps(dict(base, repeat=rep([0]), tried=None)))
+    assert R._load(p)[0] is None  # tried:null used to wedge the tick forever
+
+
+def test_remind_ls_survives_nonfinite_due():
+    reset()
+    f = Fake([agent("idle")])
+    install(f)
+    (R.SPOOL / "aaaa0002.json").write_text(
+        '{"id":"aaaa0002","due":NaN,"text":"x","session":"s","agent":"claude","cwd":"/tmp",'
+        '"title":"T","created":0}')
+    assert R.format_rows(R.rows(), now=0.0)  # listing never crashes
+    R.fire_due(10.0)
+    assert (R.SPOOL / "failed" / "aaaa0002.json").exists()
+
+
+def test_duration_cap():
+    for bad in ("9" * 400 + "d", f"{R.MAX_DURATION // 86400 + 1}d"):
+        try:
+            R.parse_duration(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+def test_tmux_cwd_and_title_formats_are_escaped():
+    reset()
+    panes = {}
+    calls = []
+    orig = (R.tmux, R._tmux_agent)
+    R.tmux = fake_tmux(panes, calls)
+    R._tmux_agent = lambda pid: None
+    try:
+        evil = dict(tmux_ctx(), cwd="/tmp/evil#(touch /tmp/PWN)", title="t#{pane_id}#(id)")
+        R.add("x", 0, evil, now=0.0)
+        f = Fake([])
+        R.emailme = f.emailme
+        R.fire_due(10.0)
+        neww = [c for c in calls if c[0][:1] == ("new-window",)][0][0]
+        assert neww[neww.index("-c") + 1] == "/tmp/evil##(touch /tmp/PWN)"
+        assert "##{pane_id}" in neww[neww.index("-n") + 1]
+        assert "##(id)" in neww[neww.index("-n") + 1]
+    finally:
+        R.tmux, R._tmux_agent = orig
+
+
+def test_tmux_prompt_strips_paste_delimiters():
+    reset()
+    calls = []
+    orig = R.tmux
+    R.tmux = fake_tmux({}, calls)
+    try:
+        R._tmux_prompt("%1", "a\x1b[201~touch /tmp/x\n\x1b[200~b")
+        buf = [c for c in calls if c[0][:1] == ("load-buffer",)][0][1]
+        assert buf == "atouch /tmp/x\nb"
+    finally:
+        R.tmux = orig
+
+
+def test_tmux_unknown_status_waits():
+    for status in (None, "weird", "working"):
+        reset()
+        panes = {"%1": {"pane_id": "%1", "pid": 11, "title": "t", "cwd": "/tmp"}}
+        agents = {"%1": ("claude", "sess-1", status, "/tmp", "t")}
+        calls = []
+        orig = (R.tmux, R._tmux_agent)
+        R.tmux = fake_tmux(panes, calls)
+        R._tmux_agent = lambda pid: agents.get("%1")
+        try:
+            R.add("x", 0, tmux_ctx(), now=0.0)
+            f = Fake([])
+            R.emailme = f.emailme
+            R.fire_due(10.0)
+            assert not any(c[0][:1] == ("paste-buffer",) for c in calls), status
+            assert len(list(R.SPOOL.glob("*.json"))) == 1
+        finally:
+            R.tmux, R._tmux_agent = orig
+
+
+def test_tmux_reopened_pane_without_agent_does_not_reopen_again():
+    reset()
+    panes = {"%9": {"pane_id": "%9", "pid": 9, "title": "t", "cwd": "/tmp"}}
+    calls = []
+    orig = (R.tmux, R._tmux_agent)
+    R.tmux = fake_tmux(panes, calls)
+    R._tmux_agent = lambda pid: None  # pane exists, agent not detected yet
+    try:
+        R.add("x", 0, dict(tmux_ctx(), reopened_pane="%9"), now=0.0)
+        f = Fake([])
+        R.emailme = f.emailme
+        for t in (10.0, 70.0, 130.0):
+            R.fire_due(t)
+        assert not any(c[0][:1] == ("new-window",) for c in calls)
+        assert f.emails == []
+    finally:
+        R.tmux, R._tmux_agent = orig
+
+
+def test_dead_sibling_pane_is_not_adopted():
+    reset()
+    a = R.add("first", 0, CTX, now=0.0)
+    b = R.add("second", 0, CTX, now=0.0)
+    R._write(R.SPOOL / f"{a['id']}.json", dict(a, reopened_pane="dead:p1"))
+    R._write(R.SPOOL / f"{b['id']}.json", dict(b, reopened_pane="dead:p1"))
+    f = Fake([])  # agent list empty; dead:p1 is gone, a freshly opened pane is live
+    orig = f.herdr
+
+    def h(*args):
+        if args[:2] == ("pane", "get"):
+            if args[2] == "dead:p1":
+                raise R.HerdrError("no such pane")
+            return {"pane": {"pane_id": args[2], "agent_status": "working"}}
+        return orig(*args)
+
+    R.herdr, R.emailme = h, f.emailme
+    # a dead sibling pane is never adopted
+    assert R.sibling_pane(dict(b, reopened_pane=None)) is None
+    R.fire_due(10.0)
+    # A reopens; B adopts A's fresh live pane instead of reopening a second time
+    assert len([c for c in f.calls if c[:2] == ("workspace", "create")]) == 1
+    assert len(f.emails) == 1
+
+
+def test_sibling_in_firing_state_is_seen():
+    reset()
+    a = R.add("first", 0, CTX, now=0.0)
+    b = R.add("second", 0, CTX, now=0.0)
+    R._write(R.SPOOL / f"{a['id']}.json", dict(a, reopened_pane="w9:p1"))
+    R.claim(R.SPOOL / f"{b['id']}.json")
+    f = Fake([agent("idle", session="other")])
+    orig = f.herdr
+
+    def h(*args):
+        if args[:2] == ("pane", "get"):
+            f.calls.append(args)
+            return {"pane": {"pane_id": args[2], "agent_status": "working"}}
+        return orig(*args)
+
+    R.herdr, R.emailme = h, f.emailme
+    rem = dict(b, reopened_pane=None)
+    assert R.sibling_pane(rem) == "w9:p1"
+
+
+def test_quarantine_never_overwrites_previous():
+    reset()
+    R._ensure_dir(R.SPOOL / "failed")
+    (R.SPOOL / "aaaa0003.json").write_text("not json 1")
+    (R.SPOOL / "aaaa0003.firing").write_text("not json 2")
+    old = time.time() - R.STALE_FIRING - 60
+    os.utime(R.SPOOL / "aaaa0003.firing", (old, old))  # stale: re-picked by the tick
+    f = Fake([])
+    install(f)
+    R.fire_due(10.0)
+    got = sorted(p.name for p in (R.SPOOL / "failed").iterdir())
+    assert got == ["aaaa0003.firing.json", "aaaa0003.json"], got
+    assert len(f.emails) == 2
+
+
+def test_write_does_not_follow_planted_tmp_symlink():
+    reset()
+    victim = R.SPOOL / "victim.txt"
+    victim.write_text("keep")
+    rem = {"id": "aaaa0004", "created": 0.0, "due": 0.0, "text": "x", "session": "s",
+           "agent": "claude", "cwd": "/tmp", "title": "T"}
+    (R.SPOOL / "aaaa0004.tmp").symlink_to(victim)
+    R._write(R.SPOOL / "aaaa0004.json", rem)
+    assert victim.read_text() == "keep"
+    assert json.loads((R.SPOOL / "aaaa0004.json").read_text())["text"] == "x"
+    assert not (R.SPOOL / "aaaa0004.tmp").is_symlink()
+
+
+def test_omp_sidecar_jsonl_ignored(monkeypatch=None):
+    d = Path(tempfile.mkdtemp())
+    main = d / "2026-12-26T01-00-00-000Z_01a2b07c-05ee-729e-a242-2cd05502d92d.jsonl"
+    main.write_text(json.dumps({"type": "message",
+                                "message": {"role": "assistant", "stopReason": "stop"}}) + "\n")
+    side = d / "Detection.jsonl"
+    side.write_text("")
+    for f in (side, main):
+        assert bool(re.search(r"_[0-9a-f-]{36}\.jsonl$", str(f))) == (f == main)
+    assert R._omp_status(str(main)) == "idle"
+
+
+def test_omp_status_ignores_non_dict_lines():
+    d = Path(tempfile.mkdtemp())
+    p = d / "s.jsonl"
+    p.write_text("123\n[]\n" + json.dumps(
+        {"type": "message", "message": {"role": "assistant", "stopReason": "stop"}}) + "\n")
+    assert R._omp_status(str(p)) == "idle"
+
+
+def test_proc_tree_without_proc_raises_clean_error():
+    orig = os.listdir
+    os.listdir = lambda p: (_ for _ in ()).throw(FileNotFoundError("/proc"))
+    try:
+        R._proc_tree(1)
+        raise AssertionError("expected HerdrError")
+    except R.HerdrError as e:
+        assert "/proc" in str(e)
+    finally:
+        os.listdir = orig
+
+
+def test_printable_strips_bidi_and_format_chars():
+    assert R._printable("a\u202eb\u2066c\u200bd\x1b[31m") == "a b c d [31m"
 
 
 if __name__ == "__main__":

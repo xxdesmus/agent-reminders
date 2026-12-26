@@ -96,7 +96,9 @@ The agent receives:
    - **Unreadable file** (bad JSON, missing fields): moved to `failed/` with an email.
      One bad file can never abort a tick or hide from `remind ls`.
    - **Live pane** with that session (looked up by session, since pane ids change):
-     prompt it if `idle`/`done`; if `working`/`blocked`, retry next minute.
+     prompt it if `idle`/`done`; any other status (including unknown) retries next minute.
+     In tmux a reopened pane that exists but has no detectable agent yet also waits —
+     it never opens a second window for the same reminder.
    - **Pane gone:** open a new herdr workspace (or, for a tmux reminder, a new tmux
      window) in the same cwd, run
      `claude --resume <id>` / `omp --resume <path>` / `agy --resume <id>`, email the user, and prompt
@@ -120,14 +122,21 @@ carry URLs, tokens, or anything else you pasted into a prompt).
 
 Requires: Python 3 (stdlib only), cron, and optionally `emailme`, plus **either** herdr
 **or** tmux (remind uses whichever pane you run it in; `install.sh` only needs one of
-them on PATH).
+them on PATH). The tmux backend reads `/proc`, so it is Linux-only; herdr mode works on
+macOS.
+
+`install.sh` copies `remind` to `~/.local/bin` and links the skill dirs; it refuses to
+replace a file or directory it does not own unless you pass `--force`. `uninstall.sh`
+removes the CLI copy, the skill links, and the managed crontab block, leaving the state
+dir (pending reminders, `failed/`) intact. Run it before uninstalling the herdr plugin.
 
 ```bash
 ./install.sh
 ```
 
-Idempotent. It symlinks `remind` into `~/.local/bin`, symlinks `skill/` into each
-harness's own user skills dir, and adds the every-minute cron entry with `PATH`,
+Idempotent. It copies `remind` into `~/.local/bin`, symlinks `skill/` into each
+harness's own user skills dir, and adds the every-minute cron entry (inside a managed
+marker block) with `PATH`,
 `HERDR_SOCKET_PATH` and `REMIND_DIR` set (cron has no shell env, so a custom
 `REMIND_DIR` must be pinned here or cron would read the default spool and never fire
 anything). Re-running repairs a stale entry (if `HOME`/`PATH`/`HERDR_SOCKET_PATH`/
@@ -157,6 +166,7 @@ after installing.
 | `test_remind.py` | Self-checks, herdr/emailme stubbed: `python3 test_remind.py`. |
 | `skill/SKILL.md` | Tells agents when/how to use `remind`. |
 | `install.sh` | Installer. |
+| `uninstall.sh` | Removes the CLI copy, skill links and managed cron block. |
 | `~/.local/state/remind/` | Runtime: reminders, `failed/`, `remind.log`, `.lock` (tick lock). |
 
 ## Troubleshooting

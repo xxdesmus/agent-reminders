@@ -1,18 +1,24 @@
 id = "xxdesmus.remind"
 name = "remind"
-version = "0.3.0"
+version = "0.3.1"
 min_herdr_version = "0.7.0"
 description = "Durable 'check back in N hours' and recurring reminders that re-prompt the same agent session (claude, omp, agy) after exit, herdr restart, or reboot."
-platforms = ["linux", "macos"]
+platforms = ["linux"]  # tmux backend reads /proc
 
 [[actions]]
 id = "list"
 title = "List reminders"
 contexts = ["workspace"]
-command = ["remind", "ls"]
+command = ["sh", "-c", "command -v remind >/dev/null && exec remind ls || exec ./remind ls"]
 
 [[actions]]
 id = "install"
 title = "Install remind (CLI + skill + cron)"
 contexts = ["workspace"]
 command = ["bash", "install.sh"]
+
+[[actions]]
+id = "uninstall"
+title = "Uninstall remind (CLI, skill links, cron)"
+contexts = ["workspace"]
+command = ["bash", "uninstall.sh"]
