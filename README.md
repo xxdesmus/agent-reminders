@@ -8,6 +8,12 @@ session exit, herdr/tmux restart, and reboot.
 remind 3h "check whether the deploy finished; if green, close the PR"
 ```
 
+- **An agent using `remind`:** read [`skill/SKILL.md`](skill/SKILL.md) — when to use it,
+  the exact commands, and what the prompt back looks like. `./install.sh` links it into
+  every harness's skills dir so agents pick it up automatically.
+- **An agent editing this repo:** read [`AGENTS.md`](AGENTS.md) — 30-second overview,
+  file map, delivery flow, invariants, and how to run the tests.
+
 ## Why
 
 Agents here run as Claude Code, omp or Antigravity (`agy`) sessions inside

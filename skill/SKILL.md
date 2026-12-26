@@ -42,3 +42,5 @@ remind cancel <id>
 - Tell the user the reminder id and due time when you set one.
 
 Log: `~/.local/state/remind/remind.log`.
+
+Maintaining `remind` itself (not just using it)? See the repo's `AGENTS.md`.
