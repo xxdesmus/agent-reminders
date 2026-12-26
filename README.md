@@ -1,7 +1,8 @@
-# universalRemind
+# agent-reminders
 
-Lets a coding agent on a headless box say "check back on X in 3 hours" and actually
-get re-prompted, in the same session, 3 hours later.
+**Reminders for coding agents.** Lets an agent on a headless box say "check back on X in
+3 hours" and actually get re-prompted, in the same session, 3 hours later. Survives
+session exit, herdr/tmux restart, and reboot.
 
 ```bash
 remind 3h "check whether the deploy finished; if green, close the PR"
@@ -41,7 +42,7 @@ remind fire-due          # what cron runs every minute
 
 ```
 ID        DUE (UTC)         WHEN        STATE     AGENT                   TEXT
-56c7b845  2026-11-16 17:00  in 21h58m   pending   claude@universalRemind  ↻ mon 09:00 weekly check
+56c7b845  2026-11-16 17:00  in 21h58m   pending   claude@agent-reminders ↻ mon 09:00 weekly check
 b10fda8b  2026-11-16 17:29  in 23h58m   pending   claude@my-app           re-check the soak test …
 ```
 
@@ -162,7 +163,7 @@ after installing.
 | Path | What |
 |---|---|
 | `remind` | The whole tool (single Python script). |
-| `herdr-plugin.toml` | Herdr marketplace manifest (`herdr plugin install xxdesmus/universalRemind`). |
+| `herdr-plugin.toml` | Herdr marketplace manifest (`herdr plugin install xxdesmus/agent-reminders`). |
 | `test_remind.py` | Self-checks, herdr/emailme stubbed: `python3 test_remind.py`. |
 | `skill/SKILL.md` | Tells agents when/how to use `remind`. |
 | `install.sh` | Installer. |

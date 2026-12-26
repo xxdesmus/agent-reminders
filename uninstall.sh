@@ -6,8 +6,8 @@
 set -euo pipefail
 
 BIN="${HOME}/.local/bin"
-BEGIN="# >>> universalRemind (managed: do not edit between these markers)"
-END="# <<< universalRemind"
+BEGIN="# >>> agent-reminders (managed: do not edit between these markers)"
+END="# <<< agent-reminders"
 
 if [ -f "$BIN/remind" ] && [ ! -L "$BIN/remind" ]; then
   rm -f -- "$BIN/remind"
@@ -33,7 +33,8 @@ for dir in "${HOME}/.agents/skills" "${HOME}/.claude/skills" "${HOME}/.codex/ski
 done
 
 existing="$(crontab -l 2>/dev/null || true)"
-legacy="$(printf '%s\n' "$existing" | grep -vE '^# universalRemind: deliver due agent reminders \(see |^\* \* \* \* \* PATH=.*HERDR_SOCKET_PATH=.*REMIND_DIR=.* remind fire-due >> ' || true)"
+legacy="$(printf '%s\n' "$existing" | grep -vE '^# (universalRemind|agent-reminders): deliver due agent reminders \(see |^\* \* \* \* \* PATH=[^'"'"'].*HERDR_SOCKET_PATH=.*REMIND_DIR=.* remind fire-due >> ' \
+  | sed -e 's/^# >>> universalRemind (managed.*/# >>> agent-reminders (managed: do not edit between these markers)/' -e 's/^# <<< universalRemind$/# <<< agent-reminders/' || true)"
 managed="$(printf '%s\n' "$legacy" | awk -v b="$BEGIN" -v e="$END" '
   $0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip { print }')"
 if [ "$managed" != "$existing" ]; then

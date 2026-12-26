@@ -84,14 +84,16 @@ link_skill "${HOME}/.gemini/config/skills" "${HOME}/.gemini/config"       # Anti
 shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 cronq() { shq "$1" | sed 's/%/\\%/g'; }
 CRON="* * * * * PATH=$(cronq "${BIN}:/usr/local/bin:/usr/bin:/bin") HERDR_SOCKET_PATH=$(cronq "$SOCK") REMIND_DIR=$(cronq "$STATE") HOME=$(cronq "$HOME") remind fire-due >> $(cronq "${STATE}/remind.log") 2>&1"
-BEGIN="# >>> universalRemind (managed: do not edit between these markers)"
-END="# <<< universalRemind"
+BEGIN="# >>> agent-reminders (managed: do not edit between these markers)"
+END="# <<< agent-reminders"
 # Re-running must repair a stale entry (HOME/PATH/HERDR_SOCKET_PATH may have moved).
 # Only our own marker block is replaced; every other crontab line is kept byte-for-byte.
 existing="$(crontab -l 2>/dev/null || true)"
-# Drop the pre-marker entry this script used to write (exact old shape only: a user's own
+# Drop the pre-marker entry older versions wrote (exact old shape only: a user's own
 # "remind fire-due" line without our env assignments is left alone).
-existing="$(printf '%s\n' "$existing" | grep -vE '^# universalRemind: deliver due agent reminders \(see |^\* \* \* \* \* PATH=.*HERDR_SOCKET_PATH=.*REMIND_DIR=.* remind fire-due >> ' || true)"
+# (the legacy line had an unquoted PATH=/...; the new marker line is quoted, so it stays)
+existing="$(printf '%s\n' "$existing" | grep -vE '^# (universalRemind|agent-reminders): deliver due agent reminders \(see |^\* \* \* \* \* PATH=[^'"'"'].*HERDR_SOCKET_PATH=.*REMIND_DIR=.* remind fire-due >> ' \
+  | sed -e 's/^# >>> universalRemind (managed.*/# >>> agent-reminders (managed: do not edit between these markers)/' -e 's/^# <<< universalRemind$/# <<< agent-reminders/' || true)"
 managed="$(printf '%s\n' "$existing" | awk -v b="$BEGIN" -v e="$END" '
   $0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip { print }')"
 block="$(printf '%s\n' "$existing" | awk -v b="$BEGIN" -v e="$END" '

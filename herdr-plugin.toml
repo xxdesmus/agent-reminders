@@ -1,6 +1,6 @@
 id = "xxdesmus.remind"
-name = "remind"
-version = "0.3.1"
+name = "Agent Reminders"
+version = "0.3.2"
 min_herdr_version = "0.7.0"
 description = "Durable 'check back in N hours' and recurring reminders that re-prompt the same agent session (claude, omp, agy) after exit, herdr restart, or reboot."
 platforms = ["linux"]  # tmux backend reads /proc
