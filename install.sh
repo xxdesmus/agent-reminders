@@ -56,6 +56,6 @@ else
   echo "cron entry installed/updated"
 fi
 
-command -v herdr >/dev/null || echo "warning: herdr not on PATH; remind needs it"
+command -v herdr >/dev/null || command -v tmux >/dev/null || echo "warning: neither herdr nor tmux on PATH; remind needs one of them"
 command -v emailme >/dev/null || echo "warning: emailme not on PATH; fallback/failure emails will be skipped"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "warning: $BIN is not on your PATH" ;; esac

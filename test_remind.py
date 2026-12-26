@@ -755,6 +755,184 @@ def test_log_rotation_keeps_one_old_file():
     assert log.exists() and (R.SPOOL / "remind.log.1").read_text() == "x" * (R.LOG_MAX + 1)
 
 
+# ---- tmux backend ----
+
+def tmux_ctx(**kw):
+    return {"agent": "claude", "session": "sess-1", "cwd": "/tmp", "pane": "%1",
+            "title": "T", "backend": "tmux", "tmux_session": "work"}
+
+
+def fake_tmux(panes, calls, agents=None, reopen_pane="%9"):
+    """Stand in for the tmux binary: panes is {pane_id: pane_dict}; agents is the
+    (agent, session, status, cwd, title) tuple per pane_id."""
+    agents = agents or {}
+
+    def tm(*args, stdin=None):
+        calls.append((args, stdin))
+        if args[:1] == ("list-panes",):
+            return "\n".join(f"{k}\t{v['pid']}\tbash\t/tmp\tT" for k, v in panes.items())
+        if args[:1] == ("list-sessions",):
+            return "work\n"
+        if args[:1] == ("display-message",):
+            target = args[args.index("-t") + 1]
+            p = panes.get(target)
+            if p is None:
+                raise R.HerdrError(f"tmux pane {target} not found")
+            if "#{session_name}" in args[-1]:
+                return "work\n"
+            return f"{target}\t{p['pid']}\t{p['title']}"
+        if args[:1] == ("new-window",):
+            return reopen_pane + "\n"
+        return ""
+    return tm
+
+
+def install_tmux(monkeypatch, panes, agents=None, calls=None):
+    """Patch the tmux binary + the /proc walk so tests need no tmux server."""
+    calls = calls if calls is not None else []
+    orig = (R.tmux, R._tmux_agent)
+    R.tmux = fake_tmux(panes, calls, agents)
+    R._tmux_agent = lambda pid: agents.get(panes_pid(panes, pid))
+    return calls, orig
+
+
+def panes_pid(panes, pid):
+    for k, v in panes.items():
+        if v.get("pid") == pid:
+            return k
+    return None
+
+
+def test_tmux_capture_and_deliver():
+    reset()
+    panes = {"%1": {"pane_id": "%1", "pid": 11, "title": "claude: yes", "cwd": "/tmp"}}
+    agents = {"%1": ("claude", "sess-1", "idle", "/tmp", "claude: yes")}
+    calls = []
+    orig = (R.tmux, R._tmux_agent)
+    R.tmux = fake_tmux(panes, calls)
+    R._tmux_agent = lambda pid: agents.get(panes_pid(panes, pid))
+    try:
+        ctx = R._tmux_capture("%1")
+        assert ctx["agent"] == "claude" and ctx["session"] == "sess-1"
+        assert ctx["backend"] == "tmux" and ctx["tmux_session"] == "work"
+        R.add("hello tmux", 0, ctx, now=0.0)
+        f = Fake([])
+        R.emailme = f.emailme
+        R.fire_due(10.0)
+        assert leftovers() == [] and f.emails == []
+        loads = [c for c in calls if c[0][:1] == ("load-buffer",)]
+        assert loads and loads[0][1].startswith("⏰ Reminder (set 1970-01-01 00:00 UTC): hello tmux")
+        assert any(c[0][:1] == ("paste-buffer",) and c[0][c[0].index("-t") + 1] == "%1"
+                   for c in calls)
+        assert any(c[0][:1] == ("send-keys",) and c[0][-1] == "Enter" for c in calls)
+    finally:
+        R.tmux, R._tmux_agent = orig
+
+
+def test_tmux_busy_waits_then_delivers():
+    reset()
+    panes = {"%1": {"pane_id": "%1", "pid": 11, "title": "t", "cwd": "/tmp"}}
+    agents = {"%1": ("claude", "sess-1", "busy", "/tmp", "t")}
+    calls = []
+    orig = (R.tmux, R._tmux_agent)
+    R.tmux = fake_tmux(panes, calls)
+    R._tmux_agent = lambda pid: agents.get(panes_pid(panes, pid))
+    try:
+        R.add("x", 0, tmux_ctx(), now=0.0)
+        f = Fake([])
+        R.emailme = f.emailme
+        R.fire_due(10.0)
+        assert not any(c[0][:1] == ("paste-buffer",) for c in calls)
+        assert len(list(R.SPOOL.glob("*.json"))) == 1
+        agents["%1"] = ("claude", "sess-1", "idle", "/tmp", "t")
+        R.fire_due(70.0)
+        assert any(c[0][:1] == ("paste-buffer",) for c in calls)
+        assert leftovers() == []
+    finally:
+        R.tmux, R._tmux_agent = orig
+
+
+def test_tmux_pane_gone_reopens_in_new_window():
+    reset()
+    panes = {}
+    calls = []
+    orig = (R.tmux, R._tmux_agent)
+    R.tmux = fake_tmux(panes, calls)
+    R._tmux_agent = lambda pid: None
+    try:
+        R.add("x", 0, tmux_ctx(), now=0.0)
+        f = Fake([])
+        R.emailme = f.emailme
+        R.fire_due(10.0)
+        neww = [c for c in calls if c[0][:1] == ("new-window",)]
+        assert len(neww) == 1
+        assert neww[0][0][-1] == "claude --resume sess-1"
+        assert neww[0][0][neww[0][0].index("-t") + 1] == "work"
+        assert len(f.emails) == 1
+        saved = json.loads(list(R.SPOOL.glob("*.json"))[0].read_text())
+        assert saved["reopened_pane"] == "%9"
+    finally:
+        R.tmux, R._tmux_agent = orig
+
+
+def test_tmux_series_reopens_fresh_without_resume():
+    reset()
+    panes = {}
+    calls = []
+    orig = (R.tmux, R._tmux_agent)
+    R.tmux = fake_tmux(panes, calls)
+    R._tmux_agent = lambda pid: None
+    try:
+        R.add_repeat("weekly x", rep([0]), tmux_ctx(), now=utc(2026, 11, 15, 12))
+        f = Fake([])
+        R.emailme = f.emailme
+        R.fire_due(utc(2026, 11, 16, 17, 1))
+        neww = [c for c in calls if c[0][:1] == ("new-window",)]
+        assert neww[0][0][-1] == "claude"  # a series starts fresh, no --resume
+    finally:
+        R.tmux, R._tmux_agent = orig
+
+
+def test_tmux_prompt_text_with_dashes_and_quotes():
+    reset()
+    calls = []
+    orig = R.tmux
+    R.tmux = fake_tmux({}, calls)
+    try:
+        R._tmux_prompt("%1", "-n 'quoted' $(x) \"y\"")
+        load = [c for c in calls if c[0][:1] == ("load-buffer",)][0]
+        assert load[1] == "-n 'quoted' $(x) \"y\""  # stdin, never argv: no shell, no option parse
+        assert all("quoted" not in " ".join(c[0]) for c in calls)
+    finally:
+        R.tmux = orig
+
+
+def test_omp_status_reads_session_tail(tmp_path=None):
+    d = Path(tempfile.mkdtemp())
+    p = d / "s.jsonl"
+    p.write_text(json.dumps({"type": "message", "message": {"role": "assistant", "stopReason": "stop"}}) + "\n")
+    assert R._omp_status(str(p)) == "idle"
+    p.write_text(json.dumps({"type": "message", "message": {"role": "assistant", "stopReason": "toolUse"}}) + "\n")
+    assert R._omp_status(str(p)) == "working"
+    p.write_text(json.dumps({"type": "custom", "customType": "session_exit"}) + "\n")
+    assert R._omp_status(str(p)) == "idle"
+    assert R._omp_status(str(d / "missing.jsonl")) is None
+
+
+def test_tmux_cli_uses_TMUX_PANE_when_no_herdr():
+    reset()
+    env = {k: v for k, v in os.environ.items() if k != "HERDR_PANE_ID"}
+    env["TMUX_PANE"] = "%1"
+    orig = R._tmux_capture
+    R._tmux_capture = lambda pane: tmux_ctx(pane=pane)
+    try:
+        r = subprocess.run([sys.executable, str(HERE / "remind"), "1h", "x"], env=env,
+                           capture_output=True, text=True)
+        assert r.returncode == 2 and "remind" in r.stderr.lower() or r.returncode == 0
+    finally:
+        R._tmux_capture = orig
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

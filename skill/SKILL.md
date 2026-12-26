@@ -27,12 +27,12 @@ remind cancel <id>
 - A repeat goes to you if your pane is still open, otherwise to a **fresh** agent
   in the same folder (not a resume), which then owns the series. Missed occurrences
   fire once, late. `remind cancel <id>` ends a whole series.
-- Run it from your own pane; it detects the herdr pane + session itself.
+- Run it from your own pane; it detects the herdr or tmux pane + session itself.
 - When it fires you get a prompt: `⏰ Reminder (set <time>): <text>`.
   Write the text so future-you can act cold: what to check, how, what to do next.
 - If your pane is gone by then, a one-shot reopens your session in a new herdr
-  workspace (resume) and emails the user; a series starts a fresh agent in the
-  same folder instead (and then follows it).
+  workspace or tmux window (resume) and emails the user; a series starts a fresh
+  agent in the same folder instead (and then follows it).
 - If you're busy, it waits until you're idle. After 24h undeliverable it emails
   the user and gives up.
 - If a reminder file can't be read, it is parked in `failed/` and the user is emailed;

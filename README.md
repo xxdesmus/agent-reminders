@@ -10,7 +10,8 @@ remind 3h "check whether the deploy finished; if green, close the PR"
 ## Why
 
 Agents here run as Claude Code, omp or Antigravity (`agy`) sessions inside
-[herdr](https://herdr.dev) panes.
+[herdr](https://herdr.dev) panes or plain `tmux` panes (both backends are
+detected automatically: `HERDR_PANE_ID`, else `TMUX_PANE`).
 Claude Code's own scheduling doesn't cover this:
 
 | Tool | Why it fails here |
@@ -24,7 +25,7 @@ it would need a local poller anyway. A local cron + files on disk is enough.
 
 ## Usage
 
-Run from inside an agent's herdr pane (the agent normally does this itself via the
+Run from inside an agent's herdr or tmux pane (the agent normally does this itself via the
 `remind` skill):
 
 ```bash
@@ -76,9 +77,12 @@ The agent receives:
 
 ## How it works
 
-1. `remind <dur> <text>` reads `HERDR_PANE_ID`, asks herdr for that pane's agent
-   (`claude`/`omp`/`agy`), its **session id**, cwd and title, and writes
-   `~/.local/state/remind/<id>.json`.
+1. `remind <dur> <text>` reads `HERDR_PANE_ID` (or `TMUX_PANE`), asks the terminal
+   backend for that pane's agent (`claude`/`omp`/`agy`), its **session id**, cwd and
+   title, and writes `~/.local/state/remind/<id>.json`. In tmux the agent is found from
+   the pane's process tree (claude: `~/.claude/sessions/<pid>.json`; omp: the session
+   file it holds open; agy: its log's conversation id), with idle/busy read from the
+   same source.
 2. Cron runs `remind fire-due` every minute. The whole tick takes an exclusive `flock`
    on `~/.local/state/remind/.lock`: a tick can outlive its minute (a herdr call is
    allowed 180s), and two overlapping ticks could otherwise both reopen the same dead
@@ -93,13 +97,14 @@ The agent receives:
      One bad file can never abort a tick or hide from `remind ls`.
    - **Live pane** with that session (looked up by session, since pane ids change):
      prompt it if `idle`/`done`; if `working`/`blocked`, retry next minute.
-   - **Pane gone:** open a new herdr workspace in the same cwd, run
+   - **Pane gone:** open a new herdr workspace (or, for a tmux reminder, a new tmux
+     window) in the same cwd, run
      `claude --resume <id>` / `omp --resume <path>` / `agy --resume <id>`, email the user, and prompt
      that pane on a later tick once it's idle. Two reminders for the same dead
      session share one reopened pane (never two agents on one session) — but only
      when they want the same kind of pane: a one-shot resumes that session, a series
      starts a fresh agent, and those are not interchangeable.
-   - **Error** (herdr down, etc.): retry every minute; email once on first failure.
+   - **Error** (herdr/tmux down, etc.): retry every minute; email once on first failure.
    - **24h overdue:** email a give-up notice, move to `failed/`.
 
 Every write is atomic (`tmp` + `rename`) and fsynced (file and directory), so a reminder
@@ -113,7 +118,9 @@ carry URLs, tokens, or anything else you pasted into a prompt).
 
 ## Install
 
-Requires: Python 3 (stdlib only), herdr, cron, and optionally `emailme`.
+Requires: Python 3 (stdlib only), cron, and optionally `emailme`, plus **either** herdr
+**or** tmux (remind uses whichever pane you run it in; `install.sh` only needs one of
+them on PATH).
 
 ```bash
 ./install.sh
@@ -146,6 +153,7 @@ after installing.
 | Path | What |
 |---|---|
 | `remind` | The whole tool (single Python script). |
+| `herdr-plugin.toml` | Herdr marketplace manifest (`herdr plugin install xxdesmus/universalRemind`). |
 | `test_remind.py` | Self-checks, herdr/emailme stubbed: `python3 test_remind.py`. |
 | `skill/SKILL.md` | Tells agents when/how to use `remind`. |
 | `install.sh` | Installer. |

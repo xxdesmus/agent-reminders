@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""remind — schedule a prompt back to this herdr agent session later.
+"""remind — schedule a prompt back to this coding-agent session later.
 
     remind 3h "check whether the deploy finished"
     remind every mon 09:00 "weekly: review open PRs"   # days: mon..sun,a,b | day | weekday | weekend
@@ -9,8 +9,10 @@
     remind fire-due          # cron, every minute
 
 Reminders are JSON files in $REMIND_DIR (default ~/.local/state/remind/).
+Works inside a herdr pane (HERDR_PANE_ID) or a tmux pane (TMUX_PANE).
 fire-due finds the agent's live pane by session id and prompts it; if the
-pane is gone it reopens the session in a new herdr workspace and emails you.
+pane is gone it reopens the session in a new herdr workspace / tmux window
+and emails you.
 """
 
 import fcntl
@@ -36,6 +38,7 @@ STALE_FIRING = 600   # a .firing file this old means its fire-due run died
 GIVE_UP = 86400      # seconds overdue before we stop trying
 LOG_MAX = 1 << 20    # rotate remind.log past 1 MiB (cron appends to it every minute)
 RESUME = {"claude": "claude", "omp": "omp", "agy": "agy"}  # all take --resume <session>
+BUSY = {"working", "busy", "blocked", "running"}  # tmux agent statuses that mean "don't paste yet"
 # A reminder file we cannot fully read is undeliverable: park it in failed/ and email,
 # never leave it sitting in the spool looking like it will still fire.
 REQUIRED = ("id", "text", "session", "agent", "cwd", "title")
@@ -128,6 +131,268 @@ def herdr(*args):
         return json.loads(r.stdout).get("result", {}) if r.stdout.strip() else {}
     except json.JSONDecodeError as e:
         raise HerdrError(f"herdr {' '.join(args[:2])}: bad JSON") from e
+
+
+def tmux(*args, stdin=None):
+    try:
+        r = subprocess.run(["tmux", *args], input=stdin, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise HerdrError(f"tmux {' '.join(args[:2])}: {e}") from e
+    if r.returncode != 0:
+        raise HerdrError(f"tmux {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
+
+
+def _proc_tree(pid):
+    """The pid and all its descendants (a tmux pane's pid is the shell; the agent is a child)."""
+    kids = {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            with open(f"/proc/{p}/stat") as f:
+                s = f.read()
+            ppid = int(s.rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        kids.setdefault(ppid, []).append(int(p))
+    out, stack = [], [pid]
+    while stack:
+        x = stack.pop()
+        out.append(x)
+        stack.extend(kids.get(x, []))
+    return out
+
+
+def _comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _environ(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            return dict(kv.split(b"=", 1) for kv in f.read().split(b"\0") if b"=" in kv)
+    except OSError:
+        return {}
+
+
+def _agent_of(pid):
+    """(agent, session, status, cwd, title) for an agent process, or None."""
+    comm = _comm(pid)
+    if comm == "claude":
+        try:
+            d = json.loads(Path(f"~/.claude/sessions/{pid}.json").expanduser().read_text())
+        except (OSError, ValueError):
+            return None
+        if not d.get("sessionId") or d.get("pid") != pid:
+            return None
+        st = d.get("status")
+        return ("claude", d["sessionId"], st if isinstance(st, str) else None,
+                d.get("cwd") or os.path.expanduser("~"), d.get("name") or "claude")
+    if comm == "omp":
+        # omp exports PI_SESSION_ID only to the shells it spawns, not to itself: find the
+        # session by the file it holds open (the writer keeps it open for the whole run).
+        sess = None
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    t = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if "/.omp/agent/sessions/" in t and t.endswith(".jsonl"):
+                    sess = t
+                    break
+        except OSError:
+            pass
+        if not sess:
+            return None
+        m = re.search(r"_([0-9a-f-]{36})\.jsonl$", sess)
+        sid = m.group(1) if m else os.path.basename(sess)[:-6]
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = os.path.expanduser("~")
+        return ("omp", sid, _omp_status(sess), cwd, "omp")
+    if comm == "agy":
+        try:
+            log = os.readlink(f"/proc/{pid}/fd/1")
+            with open(log, "rb") as f:
+                tail = f.read()[-200_000:].decode("utf-8", "replace")
+        except OSError:
+            return None
+        hits = re.findall(r"conversation ([0-9a-f-]{36})", tail)
+        if not hits:
+            return None
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = os.path.expanduser("~")
+        return ("agy", hits[-1], _agy_status(hits[-1]), cwd, "agy")
+    return None
+
+
+def _omp_status(path):
+    """idle when the session's last assistant turn finished (stopReason 'stop'), else working."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 64_000))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "custom" and d.get("customType") == "session_exit":
+            return "idle"
+        if d.get("type") == "message":
+            msg = d.get("message") or {}
+            role, stop = msg.get("role"), msg.get("stopReason")
+            if role == "assistant" and stop == "stop":
+                return "idle"
+            return "working"  # toolUse / toolResult / anything mid-turn
+    return None
+
+
+def _agy_status(conversation):
+    """agy's own run status, from the summaries DB (IDLE vs BUSY/RUNNING)."""
+    try:
+        import sqlite3
+        db = Path("~/.gemini/antigravity-cli/conversation_summaries.db").expanduser()
+        if not db.exists():
+            return None
+        c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = c.execute("select status from conversation_summaries where conversation_id = ?",
+                            (conversation,)).fetchone()
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001 — status is a hint; never fail detection over it
+        return None
+    if not row or not row[0]:
+        return None
+    st = row[0]
+    return "idle" if st.endswith("_IDLE") else "working"
+
+
+def _tmux_panes():
+    out = tmux("list-panes", "-a", "-F",
+               "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}")
+    panes = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        panes.append({"pane_id": parts[0], "pid": int(parts[1]) if parts[1].isdigit() else 0,
+                      "cmd": parts[2], "cwd": parts[3], "title": parts[4]})
+    return panes
+
+
+def _tmux_agent(pid):
+    for p in _proc_tree(pid):
+        a = _agent_of(p)
+        if a:
+            return a
+    return None
+
+
+def _tmux_pane_info(pane_id):
+    out = tmux("display-message", "-p", "-t", pane_id, "#{pane_id}\t#{pane_pid}\t#{pane_title}")
+    parts = out.strip().split("\t")
+    if len(parts) < 3 or not parts[1].isdigit():
+        raise HerdrError(f"tmux pane {pane_id} not found")
+    return {"pane_id": parts[0], "pid": int(parts[1]), "title": parts[2]}
+
+
+def _tmux_agent_info(pane_id):
+    """Normalized pane dict (same shape as herdr's pane get), or None if no agent there."""
+    info = _tmux_pane_info(pane_id)
+    a = _tmux_agent(info["pid"])
+    if not a:
+        return None
+    agent, session, status, cwd, title = a
+    return {"pane_id": info["pane_id"], "agent": agent, "agent_session": {"value": session},
+            "agent_status": status, "cwd": cwd, "title": title or info["title"]}
+
+
+def _tmux_capture(pane_id):
+    info = _tmux_pane_info(pane_id)
+    a = _tmux_agent(info["pid"])
+    if not a or a[0] not in RESUME:
+        raise HerdrError(f"tmux pane {pane_id} has no claude/omp/agy agent session")
+    agent, session, _, cwd, title = a
+    try:
+        tmux_session = tmux("display-message", "-p", "-t", pane_id, "#{session_name}").strip()
+    except HerdrError:
+        tmux_session = ""
+    return {"agent": agent, "session": session, "cwd": cwd, "pane": info["pane_id"],
+            "title": title or info["title"] or agent, "backend": "tmux",
+            "tmux_session": tmux_session}
+
+
+def _tmux_find_pane(session):
+    for p in _tmux_panes():
+        a = _tmux_agent(p["pid"])
+        if a and a[1] == session:
+            agent, sess, status, cwd, title = a
+            return {"pane_id": p["pane_id"], "agent": agent, "agent_session": {"value": sess},
+                    "agent_status": status, "cwd": cwd, "title": title or p["title"]}
+    return None
+
+
+def _tmux_prompt(pane, text):
+    buf = f"remind-{secrets.token_hex(4)}"
+    tmux("load-buffer", "-b", buf, "-", stdin=text)
+    tmux("paste-buffer", "-p", "-d", "-b", buf, "-t", pane)
+    tmux("send-keys", "-t", pane, "Enter")
+
+
+def _tmux_reopen(rem):
+    cmd = [RESUME[rem["agent"]]] if rem.get("repeat") else [RESUME[rem["agent"]], "--resume", rem["session"]]
+    target = rem.get("tmux_session")
+    if not target:
+        try:
+            target = tmux("list-sessions", "-F", "#{session_name}").splitlines()[0]
+        except (HerdrError, IndexError):
+            target = None
+    args = ["new-window", "-d", "-P", "-F", "#{pane_id}", "-c", rem["cwd"],
+            "-n", f"⏰ {rem['title']}"[:60]]
+    if target:
+        args += ["-t", target]
+    args.append(shlex.join(cmd))
+    pane = tmux(*args).strip()
+    rem["reopened_pane"] = pane  # persisted on release; later ticks prompt it once idle
+    return pane
+
+
+def _tmux_deliver(rem, now):
+    a = _tmux_find_pane(rem["session"])
+    if a is None and rem.get("reopened_pane"):
+        try:
+            a = _tmux_agent_info(rem["reopened_pane"])
+        except HerdrError:
+            a = None
+    if a is not None:
+        if a.get("agent_status") in BUSY:
+            return "retry"
+        _tmux_prompt(a["pane_id"], message(rem))
+        new = (a.get("agent_session") or {}).get("value")
+        if rem.get("repeat") and new:
+            rem["session"], rem["pane"] = new, a["pane_id"]
+        return "delivered"
+    pane = sibling_pane(rem)
+    if pane:
+        rem["reopened_pane"] = pane
+        return "waiting"
+    _tmux_reopen(rem)
+    return "reopened"
 
 
 def emailme(subject, body):
@@ -357,6 +622,8 @@ def reopen(rem):
 
 
 def deliver(rem, now):
+    if rem.get("backend") == "tmux":
+        return _tmux_deliver(rem, now)
     a = find_pane(rem["session"])
     if a is None and rem.get("reopened_pane"):
         try:  # we already reopened it on an earlier tick; wait on that pane
@@ -391,7 +658,8 @@ def sibling_pane(rem):
         sib, _ = _load(p)
         if (sib and sib["id"] != rem["id"] and sib.get("reopened_pane")
                 and sib["session"] == rem["session"] and sib["agent"] == rem["agent"]
-                and bool(sib.get("repeat")) == bool(rem.get("repeat"))):
+                and bool(sib.get("repeat")) == bool(rem.get("repeat"))
+                and sib.get("backend") == rem.get("backend")):  # herdr pane ids are not tmux ids
             return sib["reopened_pane"]
     return None
 
@@ -492,10 +760,12 @@ def _attempt(rem, firing, now):
         return
     release(firing, rem)  # retry, or reopened and waiting for the agent to go idle
     if outcome == "reopened":
+        where = ("new tmux window pane" if rem.get("backend") == "tmux"
+                 else "new herdr workspace pane")
         emailme(f"remind: reopened '{rem['title']}'",
                 f"Its pane was gone, so I {'started a fresh' if rem.get('repeat') else 'resumed the'} "
-                f"{rem['agent']} {'agent' if rem.get('repeat') else 'session'} in new herdr "
-                f"workspace pane {rem['reopened_pane']} ({rem['cwd']}). It gets this prompt "
+                f"{rem['agent']} {'agent' if rem.get('repeat') else 'session'} in {where} "
+                f"{rem['reopened_pane']} ({rem['cwd']}). It gets this prompt "
                 f"once idle (if it's stuck on a prompt, answer it there):\n\n{message(rem)}")
 
 
@@ -640,11 +910,16 @@ def main(argv):
         print(f"remind: {e}", file=sys.stderr)
         return 2
     pane = os.environ.get("HERDR_PANE_ID")
+    backend = "herdr"
     if not pane:
-        print("remind: not inside a herdr pane (HERDR_PANE_ID unset)", file=sys.stderr)
+        pane = os.environ.get("TMUX_PANE")
+        backend = "tmux"
+    if not pane:
+        print("remind: not inside a herdr pane (HERDR_PANE_ID unset) or a tmux pane "
+              "(TMUX_PANE unset)", file=sys.stderr)
         return 2
     try:
-        ctx = capture(pane)
+        ctx = _tmux_capture(pane) if backend == "tmux" else capture(pane)
     except HerdrError as e:
         print(f"remind: {e}", file=sys.stderr)
         return 2
