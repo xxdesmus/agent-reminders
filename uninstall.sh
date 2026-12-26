@@ -25,7 +25,9 @@ for dir in "${HOME}/.agents/skills" "${HOME}/.claude/skills" "${HOME}/.codex/ski
   link="$dir/remind"
   if [ -L "$link" ]; then
     target="$(readlink -f "$link" 2>/dev/null || true)"
-    if [ -n "$target" ] && [ -f "$(dirname "$target")/herdr-plugin.toml" ]; then
+    raw="$(readlink "$link" 2>/dev/null || true)"
+    if { [ -n "$target" ] && [ -f "$(dirname "$target")/herdr-plugin.toml" ]; } \
+       || { [ -z "$target" ] && [ "$(basename "$raw")" = "skill" ]; }; then
       rm -f -- "$link"
       echo "removed $link"
     fi

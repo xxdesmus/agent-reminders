@@ -26,8 +26,16 @@ link_into() {  # link_into <source> <dest> <what>
     fi
   fi
   if [ -L "$dst" ]; then
-    # Ours only if it points at a remind checkout (a dir holding herdr-plugin.toml).
-    if [ ! -f "$(dirname "$(readlink -f "$dst" 2>/dev/null || echo /nonexistent)")/herdr-plugin.toml" ]; then
+    # Ours if it points at a remind checkout (a dir holding herdr-plugin.toml), or a
+    # dangling link left when the checkout moved (still named like our source).
+    tgt="$(readlink -f "$dst" 2>/dev/null || true)"
+    if [ -z "$tgt" ]; then
+      tgt="$(readlink "$dst" 2>/dev/null || true)"
+      if [ "$(basename "$tgt")" != "$(basename "$src")" ]; then
+        if [ "$FORCE" = "--force" ]; then rm -f -- "$dst"
+        else echo "error: $dst is a dangling symlink to $tgt, not ours (--force to replace)" >&2; exit 1; fi
+      fi
+    elif [ ! -f "$(dirname "$tgt")/herdr-plugin.toml" ]; then
       if [ "$FORCE" = "--force" ]; then rm -f -- "$dst"
       else echo "error: $dst is a symlink to $(readlink "$dst"), not ours (--force to replace)" >&2; exit 1; fi
     fi
@@ -89,6 +97,8 @@ END="# <<< agent-reminders"
 # Re-running must repair a stale entry (HOME/PATH/HERDR_SOCKET_PATH may have moved).
 # Only our own marker block is replaced; every other crontab line is kept byte-for-byte.
 existing="$(crontab -l 2>/dev/null || true)"
+stale_markers=0
+printf '%s\n' "$existing" | grep -q '^# >>> universalRemind' && stale_markers=1
 # Drop the pre-marker entry older versions wrote (exact old shape only: a user's own
 # "remind fire-due" line without our env assignments is left alone).
 # (the legacy line had an unquoted PATH=/...; the new marker line is quoted, so it stays)
@@ -98,7 +108,7 @@ managed="$(printf '%s\n' "$existing" | awk -v b="$BEGIN" -v e="$END" '
   $0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip { print }')"
 block="$(printf '%s\n' "$existing" | awk -v b="$BEGIN" -v e="$END" '
   $0 == b { skip = 1; next } $0 == e { skip = 0; next } skip { print }')"
-if [ "$block" = "$CRON" ]; then
+if [ "$block" = "$CRON" ] && [ "$stale_markers" = 0 ]; then
   echo "cron entry already present"
 else
   {
